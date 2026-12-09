@@ -165,7 +165,7 @@ sitecheck-gui
 
 ```bash
 pip install -e ".[dev,gui]"
-pytest -q                     # 470 个测试，全部不依赖网络（含本地假 HTTPS 服务器的 E2E）
+pytest -q                     # 471 个测试，全部不依赖网络（含本地假 HTTPS 服务器的 E2E）
 pytest --cov=sitecheck --cov-report=term  # 总覆盖率 100%
 ruff check src tests
 python build.py               # 打包 onedir（默认）

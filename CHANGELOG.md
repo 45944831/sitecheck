@@ -6,6 +6,15 @@
 
 全量补齐此前分析出的检测手段与测试套件缺口。判定树、退出码语义与本机的 hosts 行为均不变；新增的诊断数据全部是旁证，不参与判定。
 
+### 取消不及时的并发缺陷修复（CI 发现）
+
+- **症状**：v2.0.5 首次发布时，CI 的 ubuntu/py3.13 矩阵失败 —— `test_probe_candidates_cancel_stops_promptly` 断言「取消后不应把候选全探完」，但实际 20 个候选全被探测了。
+- **根因（生产代码缺陷，非测试脆弱）**：`_probe_candidates()` 两个阶段都是「一次性把候选全部 `submit` 到线程池，再收割结果」。取消信号只在收割第一个结果时才被检查，而线程池早已把剩余候选全跑起来了 —— 用户点了取消，探测仍在继续，违背了「取消要尽快停下来」的预期。
+- **修复**：改成「边收割边补充」—— 每轮只保持不超过 `MAX_WORKERS` 个任务在飞，每次收割前先检查取消信号，命中即停止提交新任务。阶段 A（TCP）与阶段 B（TLS/HTTP）同步修复。
+- **验证**：取消后调用数从「等于候选总数」降到「一个并发窗口 + 已启动的那批」（实测上限 14，候选 20 个），400 轮重复采样零失败。
+- **测试同步加固**：原断言 `len(calls) < len(candidates)` 依赖时序，现补上确定的上界；另新增 `test_probe_candidates_cancel_during_phase_b` 覆盖阶段 B 的取消路径。
+- 覆盖率仍为 **100%**（3615 语句全覆盖），`ruff check .` 全过，测试 470 → **471 项**。
+
 ### 覆盖率提升（91.62%）
 
 - **测试 287 → 414 项**：新增 `test_coverage_cli.py` / `test_coverage_orchestrator.py` / `test_coverage_dns.py` / `test_coverage_proxy.py` / `test_coverage_audit.py`，用打桩覆盖命令行动作、调度阶段、DNS 传输、注册表/环境变量代理、CONNECT 隧道与 hosts 体检的分支。

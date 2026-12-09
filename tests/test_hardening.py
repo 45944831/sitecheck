@@ -108,7 +108,12 @@ def test_markdown_report_structure_snapshot():
 # ---------------------------------------------------------------- 并发取消
 
 def test_probe_candidates_cancel_stops_promptly(monkeypatch):
-    """并发探测中途取消：不泄漏线程，只返回真正探测过的 IP。"""
+    """并发探测中途取消：不泄漏线程，只返回真正探测过的 IP。
+
+    回归：此前候选一次性全部提交到线程池，取消信号要等到收割第一个结果
+    才被看到，那时剩下的候选早就跑完了 —— 用户点了取消，探测仍在继续。
+    现在改成「边收割边补充」，取消后新增的探测调用应止于一个并发窗口内。
+    """
     from sitecheck import orchestrator
 
     calls = []
@@ -126,7 +131,40 @@ def test_probe_candidates_cancel_stops_promptly(monkeypatch):
         should_stop=should_stop)
     assert truncated is True
     assert len(results) < len(candidates)
+    # 取消后不应把候选全探完。取消瞬间线程池里已在执行的任务会跑完，
+    # 所以上界是「一个并发窗口 + 已启动的那批」，而不是精确值。
     assert len(calls) < len(candidates)
+    assert len(calls) <= orchestrator.MAX_WORKERS * 2
+
+
+def test_probe_candidates_cancel_during_phase_b(monkeypatch):
+    """阶段 B（TLS/HTTP）中途取消同样要立刻停，不把活着的 IP 全探完。"""
+    from sitecheck import orchestrator
+
+    tcp_calls = []
+    monkeypatch.setattr(orchestrator.probemod, "tcp_probe",
+                        lambda ip, p=443, t=8: (tcp_calls.append(ip),
+                                                (TcpStatus.OK, 1.0))[1])
+    probe_calls = []
+    monkeypatch.setattr(orchestrator.probemod, "probe_ip",
+                        lambda ip, *a, **k: (probe_calls.append(ip), {})[1])
+
+    candidates = [("1.2.%d.%d" % (i // 256, i % 256), "解析") for i in range(20)]
+    state = {"stop": False}
+
+    def should_stop():
+        return state["stop"]
+
+    def progress(stage, msg, done, total):
+        # 阶段 B 开始探测后触发取消
+        if stage.endswith("TLS/HTTP）") and done >= 2:
+            state["stop"] = True
+
+    results, truncated = orchestrator._probe_candidates(
+        "example.com", candidates, 2.0, progress, "test", should_stop=should_stop)
+    assert truncated is True
+    assert probe_calls
+    assert len(probe_calls) < len(candidates)
 
 
 # ---------------------------------------------------------------- 属性测试

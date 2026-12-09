@@ -11,7 +11,7 @@ from __future__ import annotations
 import ipaddress
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime
 from typing import Optional
 
@@ -375,27 +375,34 @@ def _probe_candidates(domain: str, candidates: list[tuple[str, str]],
     # 阶段 A：并发 TCP
     alive: list[tuple[str, str]] = []
     pool = ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total))
-    futures = {
-        pool.submit(probemod.tcp_probe, ip, 443, tcp_timeout): (ip, source)
-        for ip, source in candidates
-    }
+    # 候选一次性全部 submit 的话，取消信号要到收割第一个结果时才被看到，
+    # 而线程池已经把剩下的候选全跑起来了 —— 用户点了取消，探测却还在继续。
+    # 改成「边收割边补充」：每轮只保持少量任务在飞，收割前先看取消信号。
+    pending = list(candidates)
+    in_flight: dict = {}
     try:
-        for future in as_completed(futures):
+        while pending or in_flight:
             if _stop_reason(deadline, should_stop):
                 truncated = True
                 break
-            ip, source = futures[future]
-            done += 1
-            try:
-                tcp_status, tcp_ms = future.result(timeout=tcp_timeout * 2)
-            except Exception:                              # noqa: BLE001
-                tcp_status, tcp_ms = TcpStatus.UNREACHABLE, 0.0
-            results[ip] = ProbeResult(ip=ip, source=source,
-                                      family=6 if ":" in ip else 4,
-                                      tcp=tcp_status, tcp_ms=tcp_ms)
-            if tcp_status is TcpStatus.OK:
-                alive.append((ip, source))
-            progress(stage, "TCP 可达性：%s" % ip, done, total)
+            while pending and len(in_flight) < MAX_WORKERS:
+                ip, source = pending.pop(0)
+                in_flight[pool.submit(probemod.tcp_probe, ip, 443,
+                                      tcp_timeout)] = (ip, source)
+            finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
+            for future in finished:
+                ip, source = in_flight.pop(future)
+                done += 1
+                try:
+                    tcp_status, tcp_ms = future.result(timeout=tcp_timeout * 2)
+                except Exception:                              # noqa: BLE001
+                    tcp_status, tcp_ms = TcpStatus.UNREACHABLE, 0.0
+                results[ip] = ProbeResult(ip=ip, source=source,
+                                          family=6 if ":" in ip else 4,
+                                          tcp=tcp_status, tcp_ms=tcp_ms)
+                if tcp_status is TcpStatus.OK:
+                    alive.append((ip, source))
+                progress(stage, "TCP 可达性：%s" % ip, done, total)
     finally:
         pool.shutdown(wait=not truncated, cancel_futures=truncated)
 
@@ -412,26 +419,30 @@ def _probe_candidates(domain: str, candidates: list[tuple[str, str]],
     # 一行输出都没有，看起来像卡死了。
     progress(stage_b, "并发探测 %d 个 IP（TLS + HTTP）" % total, 0, total)
     pool = ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(alive)))
-    futures = {
-        pool.submit(probemod.probe_ip, ip, domain, timeout, None, True): ip
-        for ip, _source in alive
-    }
+    pending = list(alive)
+    in_flight = {}
     try:
-        for future in as_completed(futures):
+        while pending or in_flight:
             if _stop_reason(deadline, should_stop):
                 truncated = True
                 break
-            ip = futures[future]
-            done += 1
-            try:
-                data = future.result(timeout=timeout * 3)
-            except Exception:                              # noqa: BLE001
-                data = {}
-            base = results[ip]
-            if data:
-                base.tls = data.get("tls")
-                base.http = data.get("http")
-            progress(stage_b, "探测：%s" % ip, done, total)
+            while pending and len(in_flight) < MAX_WORKERS:
+                ip, _source = pending.pop(0)
+                in_flight[pool.submit(probemod.probe_ip, ip, domain, timeout,
+                                      None, True)] = ip
+            finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
+            for future in finished:
+                ip = in_flight.pop(future)
+                done += 1
+                try:
+                    data = future.result(timeout=timeout * 3)
+                except Exception:                              # noqa: BLE001
+                    data = {}
+                base = results[ip]
+                if data:
+                    base.tls = data.get("tls")
+                    base.http = data.get("http")
+                progress(stage_b, "探测：%s" % ip, done, total)
     finally:
         pool.shutdown(wait=not truncated, cancel_futures=truncated)
 
