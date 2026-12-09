@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sitecheck"
-version = "2.0.4"
+version = "2.0.5"
 description = "网站直连检测工具：逐层定位为什么打不开，只在 hosts 真能解决时才建议改 hosts"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ dependencies = []
 
 [project.optional-dependencies]
 gui = ["PyQt5>=5.15"]
-dev = ["pytest>=7.4", "ruff>=0.4"]
+dev = ["pytest>=7.4", "pytest-cov>=5", "ruff>=0.4"]
 
 [project.scripts]
 sitecheck = "sitecheck.cli:main"

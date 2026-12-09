@@ -104,7 +104,9 @@ sitecheck family github --apply-hosts   # 批量写入（先展示完整改动�
 14 TLS/SNI 阻断 | 15 TCP 不通 | 16 解析失败 | 19 未知 | 20 部分可用
 ```
 
-只判断成功 / 失败的旧脚本行为不变。JSON 报告带 `schema_version`（当前 5），字段含义变化时才递增。每条结论都带 `evidence`（为什么这么判）、`fix_hint`（人能执行的下一步）与 `cli_hint`（命令行专用，仅终端显示），三者分开。
+只判断成功 / 失败的旧脚本行为不变。JSON 报告带 `schema_version`（当前 7），字段含义变化时才递增。每条结论都带 `evidence`（为什么这么判）、`fix_hint`（人能执行的下一步）与 `cli_hint`（命令行专用，仅终端显示），三者分开。
+
+报告另含「诊断旁证」段（`dns_recheck` 解析链核对、`packet_loss` 丢包抽样、`happy_eyeballs` IPv6 回落、80 端口回退、CNAME 链），这些字段只用于排查、不参与判定与退出码。
 
 `sitecheck github.com` 与 `sitecheck check github.com` 等价 —— 保留 v1.0 的调用方式。
 
@@ -163,7 +165,8 @@ sitecheck-gui
 
 ```bash
 pip install -e ".[dev,gui]"
-pytest -q                     # 222 个测试，全部不依赖网络
+pytest -q                     # 470 个测试，全部不依赖网络（含本地假 HTTPS 服务器的 E2E）
+pytest --cov=sitecheck --cov-report=term  # 总覆盖率 100%
 ruff check src tests
 python build.py               # 打包 onedir（默认）
 python build.py onefile       # 单文件，启动 23~35 秒，不推荐
@@ -174,7 +177,9 @@ python build.py onefile       # 单文件，启动 23~35 秒，不推荐
 ```
 src/sitecheck/
 ├── models.py        数据结构（无 IO，判定层只依赖它）
-├── dns.py           DNS：A/AAAA、CNAME 链、TCP 回退、DoH
+├── attribution.py   纯文本归因（TCP 失败态 / 证书链根因，零 IO）
+├── diagnostics.py   诊断旁证（解析链核对 / 重定向跟随 / 丢包抽样 / IPv6 回落）
+├── dns.py           DNS：A/AAAA、CNAME 链、TTL、TCP 回退、DoH
 ├── proxy.py         系统代理探测（WinINET / PAC / 环境变量）+ CONNECT 隧道
 ├── probe.py         TCP / TLS / HTTP 探测，证书 SAN 匹配
 ├── verdict.py       判定树（纯函数，可脱离网络测试）

@@ -15,6 +15,7 @@ def _offline(monkeypatch, resolved=(([], []),)):
     monkeypatch.setattr(orchestrator.proxymod, "detect", lambda: ProxyInfo())
     monkeypatch.setattr(orchestrator.hostsmod, "find_entries", lambda domain: [])
     monkeypatch.setattr(orchestrator.dnsmod, "system_resolve", lambda domain: [])
+    monkeypatch.setattr(orchestrator.dnsmod, "fetch_remote_ips", lambda domain: [])
     monkeypatch.setattr(orchestrator, "_resolve_all", lambda *a, **k: resolved[0])
     monkeypatch.setattr(orchestrator, "_check_control", lambda *a, **k: [])
 

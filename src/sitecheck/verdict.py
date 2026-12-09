@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .attribution import tcp_attribution
 from .models import DnsStatus, HttpStatus, Layer, ProbeResult, Report, TcpStatus, TlsStatus, Verdict
 
 # ---------------------------------------------------------------- 辅助
@@ -299,14 +300,36 @@ def _judge_impl(report: Report) -> Verdict:
         for p in report.probes:
             reasons[p.tcp.value] = reasons.get(p.tcp.value, 0) + 1
         detail = "、".join("%s×%d" % (k, v) for k, v in reasons.items())
+        # RST 与 TIMEOUT 的处置方式完全不同：前者是主动阻断、后者多是路由黑洞，
+        # 旧版把它们并成一个"TCP 不通"，用户无法判断该换 IP 还是该上代理。
+        dominant = max(reasons, key=lambda k: reasons[k])
+        status_map = {s.value: s for s in TcpStatus}
+        attribution = tcp_attribution(status_map.get(dominant, TcpStatus.UNREACHABLE))
+        all_same = len(reasons) == 1
+        evidence = ("共探测 %d 个候选 IP，443 端口无一连通（%s）。"
+                    "控制组正常，说明本机出网没问题，问题在这一目标上。"
+                    % (len(report.probes), detail))
+        if attribution:
+            evidence += ("失败类型以 %s 为主：%s。"
+                         % (dominant, attribution)
+                         if all_same else
+                         "其中最多的是 %s：%s。" % (dominant, attribution))
+        advice = ("不适用：连 TCP 都连不上，改 hosts 和换 IP 通常解决不了。"
+                  "可能是服务器下线、端口被封，或需要代理才能访问。")
+        if dominant == TcpStatus.RESET.value:
+            advice = ("不适用：RST 是主动阻断特征，改 hosts / 换 DNS 无效，"
+                      "需要代理或隧道；若本机装有安全软件，也请排查其拦截规则。")
+        elif dominant == TcpStatus.TIMEOUT.value:
+            advice = ("改 hosts 解决的希望不大，但 SYN 无响应多为路由问题，"
+                      "换网络（如手机热点）或换出口 IP 有可能改善。")
+        elif dominant == TcpStatus.UNREACHABLE.value:
+            advice = ("不适用：网络层就不可达，先排查本机路由 / 网卡 / 防火墙，"
+                      "改 hosts 与目标站点都无关。")
         return Verdict(
             layer=Layer.TCP_BLOCKED,
             headline="所有候选 IP 的 443 端口均不可达",
-            evidence=("共探测 %d 个候选 IP，443 端口无一连通（%s）。"
-                      "控制组正常，说明本机出网没问题，问题在这一目标上。"
-                      % (len(report.probes), detail)),
-            hosts_advice=("不适用：连 TCP 都连不上，改 hosts 和换 IP 都解决不了。"
-                          "可能是服务器下线、端口被封，或需要代理才能访问。"),
+            evidence=evidence,
+            hosts_advice=advice,
         )
 
     # ---- 8. 完全没有解析结果
@@ -416,6 +439,13 @@ def build_tips(report: Report, best: Optional[ProbeResult],
     elif not consistency["all_udp_agree"] and consistency["udp_sets"]:
         tips.append("不同 DNS 返回了不同 IP，属于 CDN 就近调度，通常无需处理")
 
+    # CNAME 链：www 站点被导向哪个 canonical 名，是「解析被导向怪 IP」的直接证据。
+    # 从 DNS 答案段顺带读出，零额外请求。
+    cname_targets = sorted({c for e in report.dns for c in e.cnames})
+    if cname_targets:
+        tips.append("DNS 的 CNAME 链指向：%s（%s）"
+                    % (" → ".join(cname_targets), report.domain))
+
     if report.proxy.present:
         tips.append("本机检测到代理（%s，来源：%s），直连探测结果与浏览器实际路径可能不同"
                     % (report.proxy.url, report.proxy.source))
@@ -463,8 +493,11 @@ def build_tips(report: Report, best: Optional[ProbeResult],
             tips.append("当前 %s，建议服务端升级到 TLS 1.3" % tls.version)
 
         if not tls.chain_trusted:
-            tips.append("[!] 证书链不受信任（%s），浏览器会显示安全警告"
-                        % (tls.chain_error or "自签或私有 CA"))
+            # 细分根因：过期 / 自签 / 缺中间证书，各自的处置方式不同
+            issue = tls.chain_issue or "证书链校验失败"
+            tips.append("[!] 证书链不受信任：%s，浏览器会显示安全警告。"
+                        "若是过期或中间证书缺失，属服务端配置问题，改 hosts 无法解决"
+                        % issue)
 
         if tls.days_left is not None:
             if tls.days_left < 0:

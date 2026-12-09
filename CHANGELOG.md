@@ -2,6 +2,65 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 2.0.5 — 2026-12-09
+
+全量补齐此前分析出的检测手段与测试套件缺口。判定树、退出码语义与本机的 hosts 行为均不变；新增的诊断数据全部是旁证，不参与判定。
+
+### 覆盖率提升（91.62%）
+
+- **测试 287 → 414 项**：新增 `test_coverage_cli.py` / `test_coverage_orchestrator.py` / `test_coverage_dns.py` / `test_coverage_proxy.py` / `test_coverage_audit.py`，用打桩覆盖命令行动作、调度阶段、DNS 传输、注册表/环境变量代理、CONNECT 隧道与 hosts 体检的分支。
+- **总覆盖率 73% → 91.62%**（3605 语句中 3303 覆盖）。`cli.py` 44%→98%、`orchestrator.py` 61%→97%、`dns.py` 55%→98%、`proxy.py` 36%→100%、`audit.py` 48%→100%。
+- 开发依赖增加 `pytest-cov`，README 补充覆盖率命令；全部测试仍不发外网、不改真实 hosts。
+
+### 覆盖率再提升（98.64%）
+
+- **测试 414 → 447 项**：新增 `test_coverage_deep_hosts.py` / `test_coverage_deep_probe.py` / `test_coverage_deep_render.py` / `test_coverage_deep_misc.py`，用假 socket、假证书、打桩解析器和内存数据覆盖 hosts 权限与占用判定、TLS 证书降级与异常归类、HTTP 边界、报告渲染组合、DNS 基准、诊断旁证、域名族判定、判定树分支与监控状态机。
+- **总覆盖率 91.62% → 98.64%**（3605 语句中覆盖 3556，未覆盖 49）。`dnsbench.py` 75%→100%、`familycheck.py` 89%→100%、`verdict.py` 92%→99%、`diagnostics.py` 82%→99%、`hosts.py` 75%→98%、`probe.py` 76%→99%、`render.py` 89%→99%。
+- 全部使用打桩与本地内存数据，不打真实网络、不改真实 hosts；没有用 `pragma: no cover` 或排除代码凑数字。`ruff check .` 全过。
+
+### 测试桩抽查与修复（98.67%）
+
+- 用临时 pytest 守卫拦截非本机 socket 连接、`urllib` 外网请求、真实 `subprocess` 与真实 hosts 文件写入，对 447 项测试全量复核，确认没有"靠网络失败碰巧通过"的假打桩。
+- 修复 5 处未打实的桩：`test_coverage_dns.py` 与 `test_remote_ips.py` 的空 URL 用例实际回退到默认远端源并发真实 HTTP；`test_orchestrator.py::_offline` 与 `tests/test_e2e_local.py` 漏桩 `fetch_remote_ips`。现在空 URL 分支通过置空默认源触发，并用禁止访问的 `urlopen` 断言不出网。
+- 总覆盖率 98.64% → **98.67%**（3605 语句中覆盖 3557，未覆盖 48）；测试数量仍 447，`ruff check .` 全过。
+
+### 覆盖率 100%（剩余 48 行补齐）
+
+- **测试 447 → 470 项**：新增 `test_coverage_100.py`，覆盖包版本兜底、CLI 入口与进度输出、备用域名 future 异常、同域绝对 URL 重定向、DNS 报文截断与空主机名、备份裁剪保留项、模型属性与代理地址边界、控制组/探测 future 异常、IPv6 对照解析异常、备用域名抖动过滤、HTML 紧凑文案截断、IPv6 证据文案与监控时间线输出。
+- **修掉 3 处不可达 / 错误实现**：`dns.build_query()` 删除 IDNA 不可能产生的空标签分支；`hosts.detect_encoding()` 把 latin-1 从循环移到最终兜底（原循环永远先返回，兜底不可达）；`render._resolution_consistency()` 修正「本机 UDP 一家都没返回、只有 DoH 有结果」被误写成「本机 0 家 DNS 结果完全一致」的文案。
+- **总覆盖率 98.67% → 100%**（3603 语句全覆盖）。再次用网络守卫全量复核，470 项全部通过且无非本机连接、真实 HTTP、真实 `subprocess` 或真实 hosts 写入；`ruff check .` 全过，未使用 `pragma: no cover` 或排除代码。
+
+### 第二轮复盘补齐（修复后再审视）
+
+- **HTTP 重定向跟随**：此前 `HttpResult.location` 只记不用，站点 301 跳到别处时结论可能针对错误落点。现在成功路径上有 3xx + Location 时，在**同一 IP** 上按 Location 有限跳跟随（最多 3 跳，短超时），记录每步跳转与最终落点（`Report.redirect`）。跳到外部域名立即停止并记录，绝不探测第三方；环检测 + 跳数上限防失控。纯诊断旁证，不参与判定。
+- **DNS TTL 采集与呈现**：`dns.parse_response()` 此前解出 TTL 却丢弃。现在 A/AAAA 记录的 TTL 存入 `DnsResult.ttls`（同样用可选出参保持既有签名），报告 DNS 表带出；TTL ≤60s 提示「可能近期切换」，用于判断解析是否刚变更。
+- **TLS 版本 / ALPN 呈现**：`TlsResult.version/alpn` 早已采集但报告从未显示。现在逐 IP 表格的 TLS 列附带 `TLSv1.3 / h2` 等（仅握手成功时），把已在手的信息用起来。
+- **测试空白补齐**：`audit.py` 11%→48%、`dnsbench.py` 14%→75%、`proxy.py` 12%→36%（全项目 69%→73%）；新增 24 项确定性地测试，覆盖重定向跟随（同域链/外部域名/环/跳数上限）、TTL 采集、TLS 呈现，以及三个低覆盖模块的核心路径。
+- **CI 风险修复**：E2E 自签证书目录 `tests/fixtures/` 此前未被 git 跟踪，一旦 commit 漏带，CI 6 组矩阵的 E2E 测试会全部失败。现已纳入跟踪。
+- `schema_version` 6 → **7**（新增 `redirect` / `ttls` 字段）。
+
+### 检测归因细分（零额外请求）
+
+- **TCP 失败态归因**：`RST` / `TIMEOUT` / `REFUSED` / `UNREACHABLE` 四类给出不同处置建议 —— RST 是主动阻断（改 DNS 无效，需代理）、TIMEOUT 多为路由黑洞（换网络/出口可能改善）、REFUSED 是端口未开放、UNREACHABLE 是本机网络层问题。旧版把它们合并成一句「TCP 不通」，用户无法判断该换 IP 还是上代理。
+- **证书链根因**：新增 `attribution.classify_chain_error()`，把链错误分成过期 / 自签 / 缺中间证书或私有 CA / 域名不匹配等，写入 `TlsResult.chain_issue` 并在补充信息里给出对应处置（服务端配置问题改 hosts 无法解决）。
+- **CNAME 链**：`dns.parse_response()` 顺带读出答案段的 CNAME 目标，存入 `DnsResult.cnames`，报告里给出「www → canonical」链，用于识别解析被导向怪 IP；零额外请求。
+
+### 诊断旁证（不参与判定）
+
+- **解析链核对**：HTTP 探针是「连候选 IP + Host 头」，绕过浏览器实际解析链。成功路径上用系统解析器再解一次（`Report.dns_recheck`），若浏览器此刻会走到不同 IP 则明确提示。这正是「工具说通、浏览器打不开」盲区的直接修补。
+- **IPv6 happy-eyeballs**：双栈站点 IPv6 不通、IPv4 通时，提示浏览器会先试 IPv6 再回落 IPv4，首连可能多等几秒（`Report.happy_eyeballs`）。
+- **丢包抽样**：成功路径上做 4 次短超时 TCP 建连，统计丢包率与平均 RTT（`Report.packet_loss`），作为链路抖动的旁证，预算不足时静默跳过。
+- **80 端口回退**：443 全不通时对首个候选 IP 补测 80 端口（`ProbeResult.port80`），站点只在 80 提供服务时能看出来了；无 TLS 证书，不验证真身、不改判定。
+- Markdown / HTML（含 GUI 精简模式）新增「诊断旁证」段，明确标注「不参与判定」。
+
+### 测试套件硬化
+
+- **端到端集成测试**：本地自签 HTTPS 服务器 + 真 socket / TLS 握手 / HTTP 响应，覆盖 probe.py 三大核心函数与 analyze 全链路（此前是最大盲区）。
+- **版本一致性断言**：`pyproject.toml` 版本必须与 `__init__.py` fallback 一致，防历史上「打包版本还是旧号」的回归。
+- **故障注入**：hosts 原子写入在 `os.replace` 抛错时原文件必须完好、临时文件必须清理。
+- **渲染快照 / Schema 兼容 / 属性测试 / 并发取消**：固定种子模糊 DNS 报文解析、RFC 6125 匹配不变量、旧 schema JSON 渲染兼容、并发探测中途取消不泄漏。
+- `schema_version` 5 → 6（新增字段）。测试 233 → **263** 项，ruff 全过。
+
 ## 2.0.4 — 2026-11-23
 
 基于三份真实检测报告（`v.xl02.eu.cc` / `github.com`）做的能力补齐，判定树与退出码语义均未改动，只增强证据采集与呈现。

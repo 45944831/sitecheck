@@ -195,4 +195,4 @@ def test_sni_control_shown_in_renders():
 
 def test_schema_version_bumped():
     rep = make_report()
-    assert json.loads(render.render_json(rep))["schema_version"] == 5
+    assert json.loads(render.render_json(rep))["schema_version"] == 7

@@ -108,7 +108,8 @@ def detect_encoding(raw: bytes) -> str:
     """
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
-    for enc in ("utf-8", "gbk", "latin-1"):
+    # latin-1 能解码任意字节，放在循环里永远不会走到兜底；直接作为最终回退。
+    for enc in ("utf-8", "gbk"):
         try:
             raw.decode(enc)
             return enc

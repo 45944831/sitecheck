@@ -25,6 +25,7 @@ from email.utils import parsedate_to_datetime
 from typing import Optional
 
 from . import proxy as proxymod
+from .attribution import classify_chain_error
 from .models import HttpResult, HttpStatus, ProxyInfo, TcpStatus, TlsResult, TlsStatus
 
 DEFAULT_TIMEOUT = 8.0
@@ -249,6 +250,8 @@ def tls_probe(ip: str, host: str, port: int = 443,
             return _classify_tls_error(exc2, (time.perf_counter() - t0) * 1000)
         fallback.chain_trusted = False
         fallback.chain_error = str(exc)[:100]
+        fallback.chain_issue = classify_chain_error(
+            fallback.chain_error, fallback.days_left)
         fallback.status = (TlsStatus.OK if fallback.cert_match
                            else TlsStatus.CERT_MISMATCH)
         return fallback
@@ -266,6 +269,8 @@ def tcp_probe(ip: str, port: int = 443, timeout: float = DEFAULT_TIMEOUT,
         sock.close()
         return TcpStatus.OK, (time.perf_counter() - t0) * 1000
     except ConnectionRefusedError:
+        # Linux 上主动 RST 也可能映射成 ECONNREFUSED，单看状态码无法区分
+        # "端口真没开"和"被重置"，把 RST 证据留给 TLS 阶段，这里保守记 REFUSED。
         return TcpStatus.REFUSED, (time.perf_counter() - t0) * 1000
     except ConnectionResetError:
         return TcpStatus.RESET, (time.perf_counter() - t0) * 1000

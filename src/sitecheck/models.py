@@ -45,7 +45,7 @@ class HttpStatus(str, Enum):
     SKIPPED = "skipped"         # 前置条件不满足，未发起请求
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 
 class Layer(str, Enum):
@@ -79,6 +79,12 @@ class DnsResult:
     status: DnsStatus
     ips: list[str] = field(default_factory=list)
     ipv6: list[str] = field(default_factory=list)
+    # CNAME 链：从答案段顺带读出，不再丢掉。用于看 www 站点被导向哪个 canonical 名，
+    # 是诊断「解析被导向怪 IP」的直接证据（零额外请求）。
+    cnames: list[str] = field(default_factory=list)
+    # TTL（秒）：答案段里 A/AAAA 记录的 TTL，同一个答案可能有多条不同 TTL。
+    # 用于判断「解析是不是刚切换过」——TTL 很小说明近期变更或用了短 TTL 调度。
+    ttls: list[int] = field(default_factory=list)
     ms: float = 0.0
     rcode: int = -1
     transport: str = "udp"           # udp / doh
@@ -106,6 +112,9 @@ class TlsResult:
     days_left: Optional[int] = None
     chain_trusted: bool = True
     chain_error: str = ""
+    # 链不受信任的根因分类（自签 / 私有 CA / 过期 / 中间证书缺失 / 未知）。
+    # 空串表示链可信或未分类；分类只基于已在手的 chain_error，不发新请求。
+    chain_issue: str = ""
     ms: float = 0.0
     detail: str = ""
 
@@ -149,6 +158,8 @@ class ProbeResult:
     tls: Optional[TlsResult] = None
     http: Optional[HttpResult] = None
     http_proxy: Optional[HttpResult] = None   # 经代理的对照结果
+    # 443 全不通时对同一 IP 补测的 80 端口 TCP 结果（诊断旁证，不参与判定树）。
+    port80: Optional[TcpStatus] = None
 
     @property
     def cert_ok(self) -> bool:
@@ -225,6 +236,61 @@ class AltDomain:
 
 
 @dataclass
+class DnsRecheck:
+    """HTTP 阶段的解析链核对：浏览器真正会连的那个 IP，和工具测的 IP 是否一致。
+
+    HTTP 探针是「连候选 IP + Host 头」，绕过了浏览器实际走的解析链。这里在拿到
+    成功结果后，用系统解析器（读 hosts + 缓存）再解一次，确认用户浏览器是否会
+    走到同一个 IP；不一致时给出提示，避免「工具说通、浏览器打不开」的盲区。
+    """
+    ip: str                          # 本次成功的 IP
+    resolved: list[str] = field(default_factory=list)  # 系统解析此刻返回的地址
+    consistent: bool = True          # ip 是否仍在系统解析结果里
+    detail: str = ""
+
+
+@dataclass
+class PacketLossSample:
+    """UDP/ICMP 丢包抽样（诊断旁证，不参与判定）。
+
+    只记录成功路径上的往返统计：样本数、丢包比例、RTT 均值。
+    任何平台不允许发探测包时 whole 字段留空，绝不因它失败而改变结论。
+    """
+    sent: int = 0
+    received: int = 0
+    rtt_avg_ms: float = 0.0
+    detail: str = ""
+
+    @property
+    def loss_percent(self) -> float:
+        if not self.sent:
+            return 0.0
+        return round((self.sent - self.received) / self.sent * 100, 1)
+
+
+@dataclass
+class RedirectTrace:
+    """HTTP 重定向跟随结果（诊断旁证，不参与判定树）。
+
+    HTTP 探针只测初始 URL，站点 301 跳到别处时结论可能针对错误落点。这里在
+    成功路径上按 Location 有限跳跟随，记录每一步的状态码与目标，让报告呈现
+    「首页最终落到哪里、最终是否还通」。只跟随同一目标域名的相对/绝对跳转，
+    跳到外部域名时停止并记录（不再探测第三方，避免把工具变成爬虫）。
+    """
+    steps: list[str] = field(default_factory=list)      # 每步 "301 → /path" 文本
+    final_code: Optional[int] = None                    # 最终状态码
+    final_url: str = ""                                 # 最终落点（path 或绝对 URL）
+    hops: int = 0                                       # 实际跟随跳数
+    truncated: bool = False                             # 达到最大跳数上限
+    external: str = ""                                  # 遇到外部域名时记录并停止
+    detail: str = ""
+
+    @property
+    def followed(self) -> bool:
+        return self.hops > 0 or bool(self.external)
+
+
+@dataclass
 class ProxyInfo:
     kind: ProxyKind = ProxyKind.NONE
     url: str = ""
@@ -294,6 +360,11 @@ class Report:
     ipv6_outbound: Optional[bool] = None
     sni_control: Optional[SniControl] = None   # TLS/SNI 阻断的对照实验结果
     alt_domains: list[AltDomain] = field(default_factory=list)  # 证书 SAN 同站备用域名
+    # 诊断旁证（不参与判定树，不影响退出码）：
+    dns_recheck: Optional[DnsRecheck] = None   # HTTP 阶段解析链一致性核对
+    packet_loss: Optional[PacketLossSample] = None  # UDP/ICMP 丢包抽样
+    happy_eyeballs: str = ""                   # IPv6 优先回落模拟的提示
+    redirect: Optional[RedirectTrace] = None   # HTTP 重定向跟随（诊断旁证）
     # 抖动证据：同一 IP 在不同阶段得出相反结论时记录，用于把结论降级为
     # 「链路不稳定」，避免把间歇性丢包当成稳定的应用层阻断。
     flaky_evidence: list[str] = field(default_factory=list)

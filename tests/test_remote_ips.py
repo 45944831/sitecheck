@@ -68,8 +68,15 @@ def test_fetch_uses_cache(monkeypatch):
     assert len(calls) == 1
 
 
-def test_empty_url_disables_feature():
-    assert dnsmod.fetch_remote_ips("example.com", url="") == []
+def test_empty_url_disables_feature(monkeypatch):
+    """环境变量把默认源置空时，必须完全不出网。"""
+    monkeypatch.setattr(dnsmod, "REMOTE_HOSTS_URL", "")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("远端源已禁用，不应发起 HTTP 请求")
+
+    monkeypatch.setattr(dnsmod.urllib.request, "urlopen", forbidden)
+    assert dnsmod.fetch_remote_ips("example.com") == []
 
 
 def test_collect_candidates_includes_remote_source(monkeypatch):

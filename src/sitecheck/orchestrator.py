@@ -25,6 +25,7 @@ from .models import (
     ControlResult,
     DnsResult,
     HttpStatus,
+    Layer,
     ProbeResult,
     ProxyInfo,
     Report,
@@ -38,6 +39,8 @@ DEFAULT_TIMEOUT = 8.0
 # 正常场景实测 3~8 秒；45 秒只用来兜住"多层同时超时"的最坏情况。
 DEFAULT_TOTAL_TIMEOUT = 45.0
 MAX_WORKERS = 12
+LOSS_SAMPLE_TIMEOUT = 1.0       # 丢包抽样单次建连上限，旁证不拖慢主流程
+REDIRECT_TIMEOUT = 2.0          # 重定向跟随单跳上限，旁证不拖慢主流程
 
 # 控制组：验证本机出网是否可信。
 # 用多个不同运营商的站点，任一 TLS 握手成功即认为出网正常。
@@ -563,6 +566,21 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
     if aborted:
         progress("收尾", "检测中断：%s" % aborted, 0, 0)
 
+    # 443 全不通时，对首个候选 IP 补测 80 端口（纯诊断旁证）。
+    # 有些站点只在 80 提供服务，全判"TCP 不通"会误导；但 80 通不代表目标站点
+    # 被确认（没有 TLS 证书可验），所以只写进 ProbeResult.port80，不改判定树。
+    if not aborted and report.probes and all(
+            p.tcp is not TcpStatus.OK for p in report.probes):
+        budget = _remaining(deadline, 2.0)
+        if budget > 0.3:
+            target = report.probes[0]
+            try:
+                status80, _ms = probemod.tcp_probe(
+                    target.ip, 80, min(timeout, budget))
+                target.port80 = status80
+            except Exception:                           # noqa: BLE001 - 旁证，静默
+                target.port80 = None
+
     # 真实 IP：证书匹配才算
     report.real_ips = [p.ip for p in report.probes if p.genuine]
 
@@ -589,12 +607,64 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
     # 当成稳定的阻断。用主探测与备用域名探测的已有结果交叉比对，零额外请求。
     report.flaky_evidence = _detect_flakiness(report)
 
-    # 判定
+    # 判定：判定树只读主探测证据，下面的诊断旁证都在判定之后计算，
+    # 保证旁证失败或异常绝不影响 layer 与退出码。
     report.verdict = verdictmod.judge(report)
     if not report.tips and report.verdict:
         report.tips = verdictmod.build_tips(report, _primary(report),
                                             report.verdict.layer)
+
+    # 诊断旁证：解析链核对（仅成功路径）、IPv6 回落提示、丢包抽样。
+    # 全部 best-effort，失败静默跳过，不追加会拖慢最坏耗时的等待。
+    _collect_diagnostics(report, deadline, aborted)
     return report
+
+
+def _collect_diagnostics(report: Report,
+                         deadline: Optional[float], aborted: str) -> None:
+    """给报告附加诊断旁证。判定已完成，这里的操作不影响结论与退出码。"""
+    from . import diagnostics as diagmod
+
+    primary = _primary(report)
+
+    # 1) HTTP 阶段解析链核对：浏览器真正会连的 IP 与工具测的 IP 是否一致。
+    if primary and report.verdict and report.verdict.layer is Layer.SUCCESS:
+        report.dns_recheck = diagmod.recheck_resolution(report.domain, primary.ip)
+
+    # 2) IPv6 happy-eyeballs：双栈站点浏览器先试 IPv6 的行为提示。
+    has_v6 = any(p.family == 6 for p in report.probes) or any(
+        e.ipv6 for e in report.dns)
+    if has_v6:
+        v4_ok = any(p.family == 4 and p.genuine for p in report.probes)
+        v6_ok = any(p.family == 6 and p.genuine for p in report.probes)
+        note = diagmod.happy_eyeballs_note(v4_ok, v6_ok, has_v6)
+        if note:
+            report.happy_eyeballs = note
+
+    # 3) HTTP 重定向跟随：仅当首页拿到 3xx + Location 时，在同一 IP 上有限跳跟随。
+    #    它回答"浏览器最终落到哪里"，是诊断旁证，不参与判定树与退出码。
+    if (primary and primary.http and primary.http.status is HttpStatus.OK
+            and 300 <= (primary.http.code or 0) < 400
+            and primary.http.location and not aborted):
+        budget = _remaining(deadline, 6.0)
+        if budget > REDIRECT_TIMEOUT:
+            try:
+                report.redirect = diagmod.follow_redirects(
+                    primary.ip, report.domain, "/", 443,
+                    timeout=min(REDIRECT_TIMEOUT, budget / 3))
+            except Exception:                           # noqa: BLE001 - 旁证，静默
+                report.redirect = None
+
+    # 4) 丢包抽样：仅在成功路径且还有预算时做，最多 4 次短超时建连。
+    #    它是"链路是否抖动"的旁证，不参与判定；失败/无预算就跳过。
+    if primary and not aborted:
+        budget = _remaining(deadline, 5.0)
+        if budget > 2.0:
+            try:
+                report.packet_loss = diagmod.sample_packet_loss(
+                    primary.ip, 443, timeout=min(LOSS_SAMPLE_TIMEOUT, budget / 4))
+            except Exception:                           # noqa: BLE001 - 旁证，静默
+                report.packet_loss = None
 
 
 def _detect_flakiness(report: Report) -> list[str]:

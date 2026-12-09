@@ -71,6 +71,22 @@ def _tls_text(probe: ProbeResult) -> str:
     return "失败"
 
 
+def _tls_detail_text(probe: ProbeResult) -> str:
+    """TLS 列的补充：版本 / ALPN（已在手数据，零额外请求）。
+
+    握手成功后才有意义；未握手时返回空串，避免表格里塞满 "-"。
+    """
+    tls = probe.tls
+    if not tls or not tls.handshake_ok:
+        return ""
+    bits = []
+    if tls.version:
+        bits.append(tls.version)
+    if tls.alpn:
+        bits.append(tls.alpn)
+    return " / ".join(bits)
+
+
 def _http_text(probe: ProbeResult) -> str:
     http = probe.http
     if not http:
@@ -126,11 +142,54 @@ def _resolution_consistency(report: Report) -> str:
                 "无 DNS 污染迹象" % (n_udp, n_addr))
     if udp_union and doh_union and not (udp_union & doh_union):
         return "本机 DNS 与远端加密解析返回的地址完全不同，存在污染迹象"
-    if udp_agree:
-        return "本机 %d 家 DNS 结果完全一致（%d 个地址）" % (n_udp, n_addr)
     if udp_sets:
-        return "本机 %d 家 DNS 返回了不同地址，属于 CDN 就近调度，属正常现象" % n_udp
+        if not udp_agree:
+            return "本机 %d 家 DNS 返回了不同地址，属于 CDN 就近调度，属正常现象" % n_udp
+        return "本机 %d 家 DNS 结果完全一致（%d 个地址）" % (n_udp, n_addr)
+    # 本机 UDP 一家都没返回地址，只有远端加密解析给出结果。
     return "仅远端加密解析返回地址（本机 UDP DNS 未返回）"
+
+
+def _diagnostic_lines(report: Report) -> list[str]:
+    """诊断旁证文本（不参与判定）。Markdown 与 HTML 共用，避免两处逻辑漂移。"""
+    out: list[str] = []
+    if report.dns_recheck and not report.dns_recheck.consistent:
+        out.append("解析链核对：%s（系统解析：%s）"
+                   % (report.dns_recheck.detail,
+                      _fmt_ips(report.dns_recheck.resolved)))
+    if report.happy_eyeballs:
+        out.append("IPv6 回落：%s" % report.happy_eyeballs)
+    if report.packet_loss and report.packet_loss.sent:
+        out.append("链路丢包抽样：%s（旁证，不影响判定）"
+                   % report.packet_loss.detail)
+    if report.redirect and report.redirect.followed:
+        red = report.redirect
+        chain = " → ".join(red.steps) if red.steps else "首页 3xx"
+        out.append("首页重定向：%s%s（旁证，不影响判定）" % (
+            chain,
+            "；最终 %s" % red.final_code if red.final_code else ""))
+    port80 = [p for p in report.probes if p.port80 is not None]
+    if port80 and all(p.tcp is not TcpStatus.OK for p in report.probes):
+        p80 = port80[0]
+        if p80.port80 is TcpStatus.OK:
+            out.append("端口 80 回退：443 不通，但 %s 的 80 端口 TCP 可连通 —— "
+                       "该站可能只在 80 提供服务（无 TLS 证书，未验证真身）；"
+                       "可尝试 http://%s 手动确认。" % (p80.ip, report.domain))
+    return out
+
+
+def _ttl_text(entry: Any) -> str:
+    """TTL 提示：附带在 DNS 耗时列，只在拿到时显示。
+
+    TTL 小（≤60s）常意味着近期改过解析或用了短 TTL 调度，是"解析刚切换"的旁证。
+    """
+    ttls = sorted(set(getattr(entry, "ttls", None) or []))
+    if not ttls:
+        return ""
+    text = "TTL %s" % "/".join(str(t) for t in ttls[:4])
+    if min(ttls) <= 60:
+        text += "（短，可能近期切换）"
+    return text
 
 
 def _dns_ms_text(ms: float) -> str:
@@ -265,6 +324,17 @@ def render_markdown(report: Report) -> str:
             add("- %s" % tip)
         add("")
 
+    # ---- 诊断旁证（不参与判定，只在拿到时呈现）
+    diagnostics = _diagnostic_lines(report)
+    if diagnostics:
+        add("## 诊断旁证")
+        add("")
+        add("> 以下信息仅供排查参考，不参与上面的判定与 hosts 建议。")
+        add("")
+        for item in diagnostics:
+            add("- %s" % item)
+        add("")
+
     # ---- 本机环境
     add("## 本机环境")
     add("")
@@ -308,11 +378,15 @@ def render_markdown(report: Report) -> str:
     add("| 服务器 | 结果（A） | 结果（AAAA） | 耗时 |")
     add("|---|---|---|---|")
     for entry in report.dns:
+        ms_text = _dns_ms_text(entry.ms)
+        ttl_text = _ttl_text(entry)
+        if ttl_text:
+            ms_text = "%s；%s" % (ms_text, ttl_text)
         add("| %s %s | %s | %s | %s |" % (
             entry.name, entry.server,
             ", ".join(entry.ips) if entry.ips else _dns_empty_text(entry),
             ", ".join(entry.ipv6) if entry.ipv6 else "-",
-            _dns_ms_text(entry.ms)))
+            ms_text))
     add("")
     add("### 远端解析（DoH，加密查询，不受 UDP 53 干扰）")
     add("")
@@ -321,11 +395,15 @@ def render_markdown(report: Report) -> str:
     add("| 端点 | 结果（A） | 结果（AAAA） | 耗时 |")
     add("|---|---|---|---|")
     for entry in report.doh:
+        ms_text = _dns_ms_text(entry.ms)
+        ttl_text = _ttl_text(entry)
+        if ttl_text:
+            ms_text = "%s；%s" % (ms_text, ttl_text)
         add("| %s | %s | %s | %s |" % (
             entry.name,
             ", ".join(entry.ips) if entry.ips else _dns_empty_text(entry),
             ", ".join(entry.ipv6) if entry.ipv6 else "-",
-            _dns_ms_text(entry.ms)))
+            ms_text))
     add("")
 
     # ---- 逐 IP
@@ -340,8 +418,12 @@ def render_markdown(report: Report) -> str:
         add("|---|---|---|---|---|---|---|")
     for probe in report.probes:
         cn = (probe.tls.cn[:28] if probe.tls and probe.tls.cn else "-")
+        tls_text = _tls_text(probe)
+        tls_detail = _tls_detail_text(probe)
+        if tls_detail:
+            tls_text = "%s(%s)" % (tls_text, tls_detail)
         row = "| %s | %s | %s | %s | %s | %s | %s" % (
-            probe.ip, probe.source, _tcp_text(probe.tcp), _tls_text(probe),
+            probe.ip, probe.source, _tcp_text(probe.tcp), tls_text,
             cn, _match_text(probe), _http_text(probe))
         if has_proxy_col:
             proxy_text = "-"
@@ -547,6 +629,19 @@ def render_html(report: Report, compact: bool = False) -> str:
             add("<li style='margin-bottom:3px;font-size:9.5pt;'>%s</li>" % _esc(tip))
         add("</ul>")
 
+    # 诊断旁证：不参与判定，compact 模式也保留（信息量小且是硬旁证）
+    diagnostics = _diagnostic_lines(report)
+    if diagnostics:
+        add("<div style='background:#f4f6f8;border-left:3px solid #8894a4;"
+            "padding:7px 10px;margin:10px 0;font-size:9pt;color:#4a5058;'>"
+            "<b>诊断旁证</b>（仅供排查，不影响判定）：</div>")
+        add("<ul style='margin:0 0 0 18px;padding:0;'>")
+        for item in diagnostics:
+            if compact and len(item) > 110:
+                item = _compact_text(item, 110)
+            add("<li style='margin-bottom:3px;font-size:9pt;'>%s</li>" % _esc(item))
+        add("</ul>")
+
     # 本机环境
     add("<h3 style='margin:14px 0 6px;font-size:11pt;'>本机环境</h3>")
     add("<table cellspacing='0' cellpadding='5' width='100%' "
@@ -601,6 +696,10 @@ def render_html(report: Report, compact: bool = False) -> str:
             "<th align='left' style='border:1px solid #e3e7ec;'>耗时</th></tr>"
             % _esc(col_name))
         for entry in entries:
+            ms_text = _dns_ms_text(entry.ms)
+            ttl_text = _ttl_text(entry)
+            if ttl_text:
+                ms_text = "%s；%s" % (ms_text, ttl_text)
             add("<tr>"
                 "<td style='border:1px solid #e3e7ec;'>%s</td>"
                 "<td style='border:1px solid #e3e7ec;'>%s</td>"
@@ -609,7 +708,7 @@ def render_html(report: Report, compact: bool = False) -> str:
                     _esc(entry.name),
                     _esc(", ".join(entry.ips) if entry.ips else _dns_empty_text(entry)),
                     _esc(", ".join(entry.ipv6) if entry.ipv6 else "-"),
-                    _esc(_dns_ms_text(entry.ms))))
+                    _esc(ms_text)))
         add("</table>")
 
     _dns_table(report.dns, "DNS 解析 · 本机（UDP，走本机网络）", "服务器")
@@ -631,8 +730,12 @@ def render_html(report: Report, compact: bool = False) -> str:
         "<th align='left' style='border:1px solid #e3e7ec;'>%s</th>" % h
         for h in headers) + "</tr>")
     for probe in report.probes:
+        tls_text = _tls_text(probe)
+        tls_detail = _tls_detail_text(probe)
+        if tls_detail:
+            tls_text = "%s(%s)" % (tls_text, tls_detail)
         cells = [
-            probe.ip, probe.source, _tcp_text(probe.tcp), _tls_text(probe),
+            probe.ip, probe.source, _tcp_text(probe.tcp), tls_text,
             (probe.tls.cn[:26] if probe.tls and probe.tls.cn else "-"),
             _match_text(probe), _http_text(probe),
         ]

@@ -20,10 +20,12 @@ import struct
 import time
 import urllib.error
 import urllib.request
+from typing import Optional
 
 from .models import DnsResult, DnsStatus
 
 QTYPE_A = 1
+QTYPE_CNAME = 5
 QTYPE_AAAA = 28
 
 UDP_RESOLVERS: list[tuple[str, str]] = [
@@ -58,9 +60,8 @@ def build_query(host: str, qtype: int = QTYPE_A, tid: int | None = None) -> byte
     """构造 DNS 查询报文。"""
     tid = random.randint(0, 65535) if tid is None else tid
     pkt = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    # IDNA 编码器本身拒绝空标签，不会再产生空 label 分支。
     for label in host.rstrip(".").encode("idna").split(b"."):
-        if not label:
-            continue
         pkt += bytes([len(label)]) + label
     return pkt + b"\x00" + struct.pack(">HH", qtype, 1)
 
@@ -120,6 +121,8 @@ def parse_response(data: bytes) -> dict:
 
     ips: list[str] = []
     ipv6: list[str] = []
+    cnames: list[str] = []
+    ttls: list[int] = []
     for _ in range(ancount):
         if off >= len(data):
             break
@@ -135,18 +138,27 @@ def parse_response(data: bytes) -> dict:
 
         if rtype == QTYPE_A and rdlen == 4:
             ips.append(socket.inet_ntoa(rdata))
+            ttls.append(_ttl)
         elif rtype == QTYPE_AAAA and rdlen == 16:
             try:
                 ipv6.append(socket.inet_ntop(socket.AF_INET6, rdata))
+                ttls.append(_ttl)
             except OSError:
                 pass
-        # CNAME / NS 等记录跳过：只要最终解析出的 A/AAAA
+        elif rtype == QTYPE_CNAME:
+            # CNAME 的 rdata 是一个域名（同样可能是压缩指针）。顺带读出，
+            # 用于看 www 站点被导向哪个 canonical 名 —— 零额外请求。
+            target, _end = _read_name(rdata, 0)
+            if target:
+                cnames.append(target)
 
     return {
         "rcode": rcode,
         "truncated": truncated,
         "ips": sorted(set(ips)),
         "ipv6": sorted(set(ipv6)),
+        "cnames": sorted(set(cnames)),
+        "ttls": sorted(set(ttls)),
     }
 
 
@@ -163,8 +175,15 @@ def _status_from(rcode: int, ips: list[str], ipv6: list[str]) -> DnsStatus:
 # ---------------------------------------------------------------- UDP / TCP
 
 def udp_query(host: str, server: str, qtype: int = QTYPE_A,
-              timeout: float = 4.0) -> tuple[list[str], list[str], int, bool, float]:
-    """返回 (ips, ipv6, rcode, truncated, ms)。失败时 rcode=-1。"""
+              timeout: float = 4.0,
+              cnames_out: Optional[list[str]] = None,
+              ttls_out: Optional[list[int]] = None
+              ) -> tuple[list[str], list[str], int, bool, float]:
+    """返回 (ips, ipv6, rcode, truncated, ms)。失败时 rcode=-1。
+
+    cnames_out / ttls_out 是可选出参：传入列表时把答案段里的 CNAME 目标与 TTL
+    追加进去，不改变返回签名（dnsbench 等既有调用方无需改动）。
+    """
     packet = build_query(host, qtype)
     t0 = time.perf_counter()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -174,6 +193,10 @@ def udp_query(host: str, server: str, qtype: int = QTYPE_A,
         data, _ = sock.recvfrom(4096)
         parsed = parse_response(data)
         ms = (time.perf_counter() - t0) * 1000
+        if cnames_out is not None:
+            cnames_out.extend(parsed.get("cnames", []))
+        if ttls_out is not None:
+            ttls_out.extend(parsed.get("ttls", []))
         return (parsed["ips"], parsed["ipv6"], parsed["rcode"],
                 parsed["truncated"], ms)
     except TimeoutError:
@@ -187,7 +210,10 @@ def udp_query(host: str, server: str, qtype: int = QTYPE_A,
 
 
 def tcp_query(host: str, server: str, qtype: int = QTYPE_A,
-              timeout: float = 4.0) -> tuple[list[str], list[str], int]:
+              timeout: float = 4.0,
+              cnames_out: Optional[list[str]] = None,
+              ttls_out: Optional[list[int]] = None
+              ) -> tuple[list[str], list[str], int]:
     """TCP 回退：UDP 被截断（TC 位）时用。DNS over TCP 有 2 字节长度前缀。"""
     packet = build_query(host, qtype)
     try:
@@ -201,6 +227,10 @@ def tcp_query(host: str, server: str, qtype: int = QTYPE_A,
             if not data:
                 return [], [], -1
             parsed = parse_response(data)
+            if cnames_out is not None:
+                cnames_out.extend(parsed.get("cnames", []))
+            if ttls_out is not None:
+                ttls_out.extend(parsed.get("ttls", []))
             return parsed["ips"], parsed["ipv6"], parsed["rcode"]
     except (OSError, ValueError):
         return [], [], -1
@@ -219,16 +249,22 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 def query_server(server: str, name: str, host: str,
                  timeout: float = 4.0) -> DnsResult:
     """向单个 DNS 服务器查 A（必要时查 AAAA），返回结构化结果。"""
-    ips, ipv6, rcode, truncated, ms = udp_query(host, server, QTYPE_A, timeout)
+    cnames: list[str] = []
+    ttls: list[int] = []
+    ips, ipv6, rcode, truncated, ms = udp_query(host, server, QTYPE_A, timeout,
+                                                cnames_out=cnames,
+                                                ttls_out=ttls)
 
     if truncated:                                  # UDP 装不下，走 TCP
-        t_ips, t_ipv6, t_rcode = tcp_query(host, server, QTYPE_A, timeout)
+        t_ips, t_ipv6, t_rcode = tcp_query(host, server, QTYPE_A, timeout,
+                                          cnames_out=cnames, ttls_out=ttls)
         if t_ips or t_ipv6:
             ips, ipv6, rcode = t_ips, t_ipv6, t_rcode
 
     # A 拿到了才查 AAAA：A 都不通说明这台服务器整体不可用，再查是浪费时间
     if rcode == 0:
-        a6, v6, rc6, _tc6, ms6 = udp_query(host, server, QTYPE_AAAA, timeout)
+        a6, v6, rc6, _tc6, ms6 = udp_query(host, server, QTYPE_AAAA, timeout,
+                                          ttls_out=ttls)
         if rc6 == 0:
             ipv6 = sorted(set(ipv6 + v6))
             ms = max(ms, ms6)
@@ -241,7 +277,9 @@ def query_server(server: str, name: str, host: str,
         status = _status_from(rcode, ips, ipv6)
 
     return DnsResult(server=server, name=name, status=status, ips=ips,
-                     ipv6=ipv6, ms=ms, rcode=rcode, transport="udp")
+                     ipv6=ipv6, cnames=sorted(set(cnames)),
+                     ttls=sorted(set(ttls)), ms=ms, rcode=rcode,
+                     transport="udp")
 
 
 # ---------------------------------------------------------------- DoH
@@ -259,7 +297,10 @@ _DOH_OPENER = _no_proxy_opener()
 
 
 def doh_query(endpoint: str, name: str, host: str,
-              qtype: int = QTYPE_A, timeout: float = 8.0) -> tuple[list[str], list[str], int, float, str]:
+              qtype: int = QTYPE_A, timeout: float = 8.0,
+              cnames_out: Optional[list[str]] = None,
+              ttls_out: Optional[list[int]] = None
+              ) -> tuple[list[str], list[str], int, float, str]:
     """RFC 8484 DoH（GET + base64url，无填充）。返回 (ips, ipv6, rcode, ms, error)。"""
     query = build_query(host, qtype)
     encoded = base64.urlsafe_b64encode(query).decode().rstrip("=")
@@ -274,6 +315,10 @@ def doh_query(endpoint: str, name: str, host: str,
             data = resp.read()
         parsed = parse_response(data)
         ms = (time.perf_counter() - t0) * 1000
+        if cnames_out is not None:
+            cnames_out.extend(parsed.get("cnames", []))
+        if ttls_out is not None:
+            ttls_out.extend(parsed.get("ttls", []))
         return parsed["ips"], parsed["ipv6"], parsed["rcode"], ms, ""
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return [], [], -1, (time.perf_counter() - t0) * 1000, str(exc)[:80]
@@ -281,9 +326,13 @@ def doh_query(endpoint: str, name: str, host: str,
 
 def query_doh(endpoint: str, name: str, host: str,
               timeout: float = 8.0) -> DnsResult:
-    ips, ipv6, rcode, ms, err = doh_query(endpoint, name, host, QTYPE_A, timeout)
+    cnames: list[str] = []
+    ttls: list[int] = []
+    ips, ipv6, rcode, ms, err = doh_query(endpoint, name, host, QTYPE_A, timeout,
+                                          cnames_out=cnames, ttls_out=ttls)
     if rcode == 0:
-        a6, v6, rc6, ms6, _err6 = doh_query(endpoint, name, host, QTYPE_AAAA, timeout)
+        a6, v6, rc6, ms6, _err6 = doh_query(endpoint, name, host, QTYPE_AAAA, timeout,
+                                            cnames_out=cnames, ttls_out=ttls)
         if rc6 == 0:
             ipv6 = sorted(set(ipv6 + v6))
             ms = max(ms, ms6)
@@ -296,7 +345,9 @@ def query_doh(endpoint: str, name: str, host: str,
         status = _status_from(rcode, ips, ipv6)
 
     return DnsResult(server=endpoint, name=name, status=status, ips=ips,
-                     ipv6=ipv6, ms=ms, rcode=rcode, transport="doh", error=err)
+                     ipv6=ipv6, cnames=sorted(set(cnames)),
+                     ttls=sorted(set(ttls)), ms=ms, rcode=rcode,
+                     transport="doh", error=err)
 
 
 # ---------------------------------------------------------------- 系统解析
