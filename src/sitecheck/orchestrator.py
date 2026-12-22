@@ -92,12 +92,18 @@ def normalize_domain(raw: str) -> str:
     value = value.replace("https://", "").replace("http://", "")
     value = value.split("/")[0].split("?")[0].split("#")[0]
     value = value.split("@")[-1]          # 去掉 user:pass@
-    if value.startswith("[") and "]" in value:   # [::1]:443
-        value = value[1:].split("]")[0]
-    elif value.count(":") == 1 and value.rsplit(":", 1)[1].isdigit():  # host:443
-        value = value.split(":")[0]
-    # 统一到 IDNA ASCII：DNS 报文、TLS SNI、hosts 与证书 SAN 都用 punycode
-    return to_ascii(value)
+    # 迭代到固定点：IDNA 剥离非 ASCII 可能新产生 "host:443" 或 "[::1]" 形式，
+    # 而这些剥离又可能暴露新的可剥离部分（如 "[:0]" -> ":0" -> ""）。
+    # 单遍处理无法保证幂等，循环到不再变化为止（每步都严格缩短，必然收敛）。
+    while True:
+        nxt = to_ascii(value)
+        if nxt.startswith("[") and "]" in nxt:        # [::1]:443
+            nxt = nxt[1:].split("]")[0]
+        elif nxt.count(":") == 1 and nxt.rsplit(":", 1)[1].isdigit():  # host:443
+            nxt = nxt.split(":")[0]
+        if nxt == value:
+            return value
+        value = nxt
 
 
 # ---------------------------------------------------------------- DNS 阶段

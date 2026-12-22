@@ -13,7 +13,7 @@ import ipaddress
 import struct
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from sitecheck import config, dns, hosts, probe, render
@@ -35,6 +35,8 @@ DOMAIN = st.lists(LABEL, min_size=1, max_size=4).map(".".join)
 IDN = st.sampled_from(["例子", "测试", "中国", "münchen", "bücher", "xn--fsqu00a"])
 
 
+@example(":\x800")   # CI 上 Hypothesis 找到的反例：IDNA 剥离后新产生端口形式
+@example("[:0]")     # IPv6 剥离后暴露端口形式，需迭代到固定点
 @given(TEXT)
 @PROP
 def test_normalize_domain_never_raises_and_idempotent(raw):
