@@ -36,3 +36,4 @@ dns-bench.json
 hosts-体检报告*.md
 greasyfork-检测报告.md
 批量检测结果.csv
+.logs/

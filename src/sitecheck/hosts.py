@@ -418,7 +418,7 @@ def flush_dns() -> tuple[bool, str]:
 
 def is_admin() -> bool:
     if not _is_windows():
-        return os.geteuid() == 0                  # type: ignore[attr-defined]
+        return os.geteuid() == 0              # Linux 专有，Windows 上不会走到
     try:
         import ctypes
         return bool(ctypes.windll.shell32.IsUserAnAdmin())

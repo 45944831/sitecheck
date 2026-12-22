@@ -28,7 +28,7 @@ dependencies = []
 
 [project.optional-dependencies]
 gui = ["PyQt5>=5.15"]
-dev = ["pytest>=7.4", "pytest-cov>=5", "ruff>=0.4", "mypy>=1.10"]
+dev = ["pytest>=7.4", "pytest-cov>=5", "ruff>=0.4", "mypy>=1.10", "hypothesis>=6.100"]
 
 [project.scripts]
 sitecheck = "sitecheck.cli:main"
@@ -73,3 +73,10 @@ warn_unused_ignores = true
 [[tool.mypy.overrides]]
 module = "sitecheck_gui.*"
 disable_error_code = ["attr-defined", "union-attr"]
+
+# 这几个模块用 os.name / _is_windows() 运行时分支隔离 Windows 专有 API
+# （ctypes.windll / winreg）。mypy 在非 Windows  runner 上做静态分析时看不到这些符号，
+# 但对应代码路径在 Linux 上永不执行，故按模块豁免 attr-defined。
+[[tool.mypy.overrides]]
+module = ["sitecheck.hosts", "sitecheck.proxy", "sitecheck.cli"]
+disable_error_code = ["attr-defined"]
