@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
 from . import dns as dnsmod
@@ -60,14 +60,15 @@ def run(timeout: float = 6.0,
     progress("DNS 对照", "正在绕过 hosts 查询真实解析 ...", 0, len(hosts_list))
     dns_map: dict[str, list[str]] = {}
     with ThreadPoolExecutor(max_workers=10) as pool:
-        futures = {pool.submit(dnsmod.query_server, "114.114.114.114", "114",
-                               host, timeout): host for host in hosts_list}
+        dns_futures = {pool.submit(dnsmod.query_server, "114.114.114.114", "114",
+                                   host, timeout): host for host in hosts_list}
         done = 0
-        for future, host in futures.items():
+        for future in as_completed(dns_futures):
+            host = dns_futures[future]
             done += 1
             try:
-                result = future.result(timeout=timeout * 2)
-                dns_map[host] = result.all_ips
+                dns_result = future.result(timeout=timeout * 2)
+                dns_map[host] = dns_result.all_ips
             except Exception:                          # noqa: BLE001
                 dns_map[host] = []
             progress("DNS 对照", "解析 %d/%d：%s" % (done, len(hosts_list), host),
@@ -98,22 +99,27 @@ def run(timeout: float = 6.0,
                 "cert_match": tls.cert_match, "http": http, "note": bogus,
                 "tls_detail": tls.detail}
 
-    results: list[dict] = []
+    # 谁先完成先处理，但按 jobs 下标回填，保证结果与 entries 行号严格对齐
+    ordered: list[dict | None] = [None] * total
     with ThreadPoolExecutor(max_workers=12) as pool:
-        futures = {pool.submit(probe_one, job): job for job in jobs}
+        probe_futures = {pool.submit(probe_one, job): idx
+                         for idx, job in enumerate(jobs)}
         done = 0
-        for future, (ip, host) in futures.items():
+        for probe_future in as_completed(probe_futures):
+            idx = probe_futures[probe_future]
+            ip, host = jobs[idx]
             done += 1
             try:
-                data = future.result(timeout=timeout * 4)
+                data: dict = probe_future.result(timeout=timeout * 4)
             except Exception as exc:                   # noqa: BLE001
                 data = {"alive": False, "tcp": TcpStatus.UNREACHABLE,
                         "tls": None, "cert_match": None, "http": None,
                         "note": "探测异常：%s" % str(exc)[:40]}
-            results.append({"host": host, "ip": ip, "dns": dns_map.get(host, []),
-                            **data})
+            ordered[idx] = {"host": host, "ip": ip, "dns": dns_map.get(host, []),
+                            **data}
             progress("逐条探测", "探测：%s" % host,
                      done, total)
+    results = [row for row in ordered if row is not None]
 
     # 补齐行号与重复标记
     seen: dict[str, int] = {}

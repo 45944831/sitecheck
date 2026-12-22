@@ -68,7 +68,7 @@ def test_package_version_fallback(monkeypatch):
     with monkeypatch.context() as scoped:
         scoped.setattr(importlib.metadata, "version", missing)
         importlib.reload(sitecheck)
-        assert sitecheck.__version__ == "2.0.5"
+        assert sitecheck.__version__ == "2.0.6"
     importlib.reload(sitecheck)
 
 
@@ -241,7 +241,8 @@ def test_check_control_future_exception(monkeypatch):
             pass
 
     monkeypatch.setattr(orch, "ThreadPoolExecutor", FakePool)
-    monkeypatch.setattr(orch, "as_completed", lambda futures: list(futures))
+    monkeypatch.setattr(orch, "wait",
+                        lambda futures, **_k: (set(futures), set()))
     rows = orch._check_control("example.com", 1.0, lambda *_a: None, "控制组", ProxyInfo())
     assert rows and all(r.ok is False and r.detail == "future boom" for r in rows)
 

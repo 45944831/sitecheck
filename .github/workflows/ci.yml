@@ -24,16 +24,27 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      - name: 安装 Qt 运行库（Linux offscreen GUI 测试需要）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-cursor0
+
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,gui]"
 
       - name: 代码风格检查
-        run: ruff check src tests
+        run: ruff check .
 
-      - name: 单元测试
-        run: pytest -q
+      - name: 静态类型检查
+        run: mypy src
+
+      - name: 单元测试与覆盖率门禁
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -q --cov=sitecheck --cov=sitecheck_gui --cov-fail-under=100
 
   build:
     name: 打包验证 (Windows)

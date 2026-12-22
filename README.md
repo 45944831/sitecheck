@@ -165,18 +165,42 @@ sitecheck-gui
 
 ```bash
 pip install -e ".[dev,gui]"
-pytest -q                     # 471 个测试，全部不依赖网络（含本地假 HTTPS 服务器的 E2E）
-pytest --cov=sitecheck --cov-report=term  # 总覆盖率 100%
-ruff check src tests
-python build.py               # 打包 onedir（默认）
-python build.py onefile       # 单文件，启动 23~35 秒，不推荐
+QT_QPA_PLATFORM=offscreen pytest -q        # 785 个测试，全部不依赖网络（含 offscreen GUI 冒烟、属性/fuzz/故障注入）
+pytest -q --cov=sitecheck --cov=sitecheck_gui --cov-fail-under=100
+ruff check .                   # 含 build.py 与测试
+mypy src                       # PEP 561 类型检查
+python build.py                # 打包 onedir（默认；自动只保留最近 2 份旧产物）
+python build.py onefile        # 单文件，启动 23~35 秒，不推荐
+python build.py clean          # 清理 build/ 与 dist/
 ```
+
+CI 与 Release 均执行上述覆盖率门禁（100%，含 GUI）与 ruff / mypy 检查。
+
+### 可选配置（无需改源码）
+
+设置环境变量 `SITECHECK_CONFIG` 指向 JSON 文件，可覆盖控制组、DNS / DoH 端点、远程 hosts 源、服务域名族与服务画像清单；配置文件缺失或损坏时静默回退内置默认。
+
+```json
+{
+  "controls": [["www.baidu.com", "百度"]],
+  "udp_resolvers": [["223.5.5.5", "阿里"]],
+  "doh_endpoints": [["https://223.5.5.5/dns-query", "DoH 阿里"]],
+  "remote_hosts_url": "https://raw.hellogithub.com/hosts",
+  "families": {"mycorp": [["a.mycorp.com", "主站", "核心", true]]},
+  "family_names": {"mycorp": "内部服务"},
+  "profiles": {"mycorp": [["主站", "a.mycorp.com"]]}
+}
+```
+
+环境变量 `SITECHECK_REMOTE_HOSTS_URL` 的优先级高于配置文件中的 `remote_hosts_url`。
 
 ### 结构
 
 ```
 src/sitecheck/
 ├── models.py        数据结构（无 IO，判定层只依赖它）
+├── domain.py        IDNA/punycode 域名归一化
+├── config.py        可选清单配置（SITECHECK_CONFIG）
 ├── attribution.py   纯文本归因（TCP 失败态 / 证书链根因，零 IO）
 ├── diagnostics.py   诊断旁证（解析链核对 / 重定向跟随 / 丢包抽样 / IPv6 回落）
 ├── dns.py           DNS：A/AAAA、CNAME 链、TTL、TCP 回退、DoH

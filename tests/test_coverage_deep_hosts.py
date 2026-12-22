@@ -116,17 +116,17 @@ def test_restore_failures(tmp_path, monkeypatch):
         hosts.restore(src, path)
 
     monkeypatch.setattr(hosts, "backup", lambda *_a, **_k: path)
-    monkeypatch.setattr(hosts.shutil, "copy2", lambda *_a, **_k: (_ for _ in ()).throw(
+    monkeypatch.setattr(hosts, "_atomic_write", lambda *_a, **_k: (_ for _ in ()).throw(
         PermissionError("denied")))
     with pytest.raises(hosts.HostsError, match="NEED_ADMIN"):
         hosts.restore(src, path)
 
-    monkeypatch.setattr(hosts.shutil, "copy2", lambda *_a, **_k: (_ for _ in ()).throw(
+    monkeypatch.setattr(hosts, "_atomic_write", lambda *_a, **_k: (_ for _ in ()).throw(
         OSError("disk")))
     with pytest.raises(hosts.HostsError, match="还原失败"):
         hosts.restore(src, path)
 
-    monkeypatch.setattr(hosts.shutil, "copy2", lambda a, b: Path(b).write_text("ok"))
+    monkeypatch.setattr(hosts, "_atomic_write", lambda a, b: a.write_bytes(b))
     msg = hosts.restore(src, path)
     assert "已从" in msg
 
@@ -151,8 +151,8 @@ def test_apply_failures(tmp_path, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(hosts, "backup", lambda *_a, **_k: tmp_path / "bak")
     monkeypatch.setattr(hosts, "_blocked_reason", lambda _e: "in-use")
-    monkeypatch.setattr(Path, "write_text", lambda self, *_a, **_k: (_ for _ in ()).throw(
-        PermissionError("locked")))
+    monkeypatch.setattr(hosts, "_atomic_write",
+                        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("locked")))
     with pytest.raises(hosts.HostsError, match="被其他程序占用"):
         hosts.apply("example.com", ["1.2.3.4"], path)
 
@@ -161,8 +161,8 @@ def test_apply_failures(tmp_path, monkeypatch):
     with pytest.raises(hosts.HostsError, match="NEED_ADMIN"):
         hosts.apply("example.com", ["1.2.3.4"], path)
 
-    monkeypatch.setattr(Path, "write_text", lambda self, *_a, **_k: (_ for _ in ()).throw(
-        OSError("full")))
+    monkeypatch.setattr(hosts, "_atomic_write",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("full")))
     with pytest.raises(hosts.HostsError, match="写入失败"):
         hosts.apply("example.com", ["1.2.3.4"], path)
 

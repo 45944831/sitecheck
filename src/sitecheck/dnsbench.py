@@ -36,32 +36,39 @@ COMMON_DOMAINS = [
 
 
 def _bench_server(server: tuple[str, str], timeout: float) -> dict:
+    """单台 DNS 的全部查询并发执行：串行 14 次最坏要等 14×timeout。"""
     ip, name = server
     latencies: list[float] = []
     ok = 0
     v6_ok = 0
 
-    for domain in COMMON_DOMAINS:
-        ips, _ipv6, rcode, _tc, ms = udp_query(domain, ip, QTYPE_A, timeout)
-        if ips:
-            ok += 1
-            latencies.append(ms)
-        elif rcode == 0:
-            ok += 1                          # 有响应但无 A（极少数情况）也算可用
-            latencies.append(ms)
-
-    for domain in COMMON_DOMAINS[:3]:        # AAAA 抽样，避免拖慢整体
-        _ips, ipv6, rcode, _tc, _ms = udp_query(domain, ip, QTYPE_AAAA, timeout)
-        if rcode == 0 and ipv6:
-            v6_ok += 1
-
     # 防污染：随机不存在的域名，干净 DNS 应返回 NXDOMAIN(3)
+    fake_domains = ["xq%d%dzk.com" % (random.randint(100000, 999999),
+                                      random.randint(10, 99))
+                    for _ in range(3)]
+    jobs = ([("a", d) for d in COMMON_DOMAINS]
+            + [("aaaa", d) for d in COMMON_DOMAINS[:3]]
+            + [("poison", d) for d in fake_domains])
+
+    def ask(job: tuple[str, str]):
+        kind, domain = job
+        qtype = QTYPE_AAAA if kind == "aaaa" else QTYPE_A
+        return kind, domain, udp_query(domain, ip, qtype, timeout)
+
+    with ThreadPoolExecutor(max_workers=min(14, len(jobs))) as pool:
+        outcomes = list(pool.map(ask, jobs))
+
     poison: list[tuple[str, int, list[str]]] = []
-    for _ in range(3):
-        fake = "xq%d%dzk.com" % (random.randint(100000, 999999),
-                                 random.randint(10, 99))
-        ips, _ipv6, rcode, _tc, _ms = udp_query(fake, ip, QTYPE_A, timeout)
-        poison.append((fake, rcode, ips))
+    for kind, domain, (ips, ipv6, rcode, _tc, ms) in outcomes:
+        if kind == "a":
+            if ips or rcode == 0:
+                ok += 1                      # 有响应但无 A（极少数情况）也算可用
+                latencies.append(ms)
+        elif kind == "aaaa":
+            if rcode == 0 and ipv6:
+                v6_ok += 1
+        else:
+            poison.append((domain, rcode, ips))
 
     return {
         "ip": ip, "name": name, "ok": ok, "total": len(COMMON_DOMAINS),

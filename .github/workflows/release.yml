@@ -29,8 +29,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,gui]" pyinstaller
 
-      - name: 测试
-        run: pytest -q
+      - name: 代码风格检查
+        run: ruff check .
+
+      - name: 静态类型检查
+        run: mypy src
+
+      - name: 测试与覆盖率门禁
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -q --cov=sitecheck --cov=sitecheck_gui --cov-fail-under=100
 
       - name: 打包
         run: python build.py

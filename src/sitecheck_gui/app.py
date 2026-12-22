@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import csv
 import os
 import sys
 import traceback
@@ -72,20 +73,6 @@ LAYER_CSS = {
     Layer.INCONCLUSIVE: CSS_INFO,
     Layer.UNKNOWN: CSS_WARN,
 }
-
-LAYER_TEXT = {
-    Layer.SUCCESS: "可直连",
-    Layer.HTTP_REJECT: "服务端拒绝",
-    Layer.HTTP_NO_RESPONSE: "应用层无响应",
-    Layer.PROXY_REQUIRED: "需要代理",
-    Layer.TLS_BLOCKED: "TLS/SNI 被切断",
-    Layer.DNS_POISONED: "DNS 污染",
-    Layer.TCP_BLOCKED: "TCP 不通",
-    Layer.DNS_FAIL: "解析失败",
-    Layer.INCONCLUSIVE: "无法判定",
-    Layer.UNKNOWN: "未知",
-}
-
 
 # ---------------------------------------------------------------- 线程
 
@@ -162,6 +149,7 @@ class MainWindow(QWidget):
         self.batch_worker: BatchWorker | None = None
         self.report = None
         self.batch_reports: list = []
+        self._pbar = 0
         self._build()
 
     # ---------- 构建 ----------
@@ -465,6 +453,7 @@ class MainWindow(QWidget):
         self.banner.setText("检测中 ...")
         self.banner.setStyleSheet(CSS_BUSY)
         self.pbar.setRange(0, 100)
+        self._pbar = 0
         self.pbar.setValue(0)
         self.log.clear()
         self.log.appendPlainText("开始检测 %s%s" % (
@@ -484,7 +473,11 @@ class MainWindow(QWidget):
         self.status.setText("%s · %s" % (stage, text))
         self.log.appendPlainText("[%s] %s" % (stage, text))
         if total > 0:
-            self.pbar.setValue(int(done * 100 / total))
+            # 阶段 B 会用自己的计数器从 0 重新报进度；取单调不减，
+            # 避免进度条先到 100% 又倒退回 0 造成"卡住/重跑"的错觉。
+            value = max(self._pbar, min(100, int(done * 100 / total)))
+            self._pbar = value
+            self.pbar.setValue(value)
 
     def cancel(self) -> None:
         if not (self.worker and self.worker.isRunning()):
@@ -502,6 +495,7 @@ class MainWindow(QWidget):
         self.b_run.setText("开始检测")
         self.b_cancel.setEnabled(False)
         if not report.incomplete:
+            self._pbar = 100
             self.pbar.setValue(100)
 
         if report.real_ips:
@@ -519,7 +513,7 @@ class MainWindow(QWidget):
         layer = verdict.layer if verdict else Layer.UNKNOWN
         self.banner.setText("%s　|　阻断点：%s" % (
             verdict.headline if verdict else "未完成",
-            LAYER_TEXT.get(layer, layer.value)))
+            rendermod.layer_label(layer)))
         self.banner.setStyleSheet(LAYER_CSS.get(layer, CSS_WARN))
 
         self.b_hosts.setEnabled(bool(verdict and verdict.hosts_write_needed))
@@ -545,6 +539,7 @@ class MainWindow(QWidget):
         self.b_run.setEnabled(True)
         self.b_run.setText("开始检测")
         self.b_cancel.setEnabled(False)
+        self._pbar = 0
         self.pbar.setValue(0)
         self.banner.setText("检测出错")
         self.banner.setStyleSheet(CSS_BAD)
@@ -568,8 +563,11 @@ class MainWindow(QWidget):
         report = self.report
         if not report or not report.verdict or not report.verdict.hosts_write_needed:
             return
-        ips = report.verdict.hosts_entry_ips or report.real_ips
+        # 与 CLI 一致：只有证书校验通过的真实 IP 才能写 hosts
+        ips = list(report.real_ips)
         if not ips:
+            QMessageBox.critical(self, "无可写入 IP",
+                                 "候选 IP 均未通过证书校验，已中止，hosts 未改动。")
             return
         domain = report.domain
 
@@ -650,11 +648,8 @@ class MainWindow(QWidget):
             if path.lower().endswith(".json") or "JSON" in selected:
                 content = rendermod.render_json(self.report)
             elif path.lower().endswith(".html") or "HTML" in selected:
-                content = ("<!DOCTYPE html><html lang='zh-CN'><head>"
-                           "<meta charset='utf-8'><title>sitecheck - %s</title>"
-                           "</head><body style='margin:28px;background:#fff;'>%s"
-                           "</body></html>"
-                           % (domain, rendermod.render_html(self.report)))
+                content = rendermod.html_shell("sitecheck - %s" % domain,
+                                               rendermod.render_html(self.report))
             else:
                 content = rendermod.render_markdown(self.report)
             with open(path, "w", encoding="utf-8") as handle:
@@ -715,7 +710,7 @@ class MainWindow(QWidget):
             cells = [
                 domain,
                 (verdict.headline if verdict else "未完成"),
-                LAYER_TEXT.get(layer, layer.value),
+                rendermod.layer_label(layer),
                 ("、".join(report.real_ips[:2]) if report.real_ips else "未确认"),
                 http_code,
                 "%.1f s" % elapsed,
@@ -757,7 +752,8 @@ class MainWindow(QWidget):
             return
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as handle:
-                handle.write("域名,结论,阻断点,真实IP,HTTP状态\n")
+                writer = csv.writer(handle)
+                writer.writerow(["域名", "结论", "阻断点", "真实IP", "HTTP状态"])
                 for report in self.batch_reports:
                     verdict = report.verdict
                     http_code = ""
@@ -765,12 +761,13 @@ class MainWindow(QWidget):
                         if probe.http and probe.http.status is HttpStatus.OK:
                             http_code = str(probe.http.code)
                             break
-                    handle.write('"%s","%s","%s","%s","%s"\n' % (
+                    writer.writerow([
                         report.domain,
-                        (verdict.headline if verdict else "").replace('"', "'"),
+                        verdict.headline if verdict else "",
                         verdict.layer.value if verdict else "",
                         " ".join(report.real_ips),
-                        http_code))
+                        http_code,
+                    ])
             QMessageBox.information(self, "已导出", path)
         except OSError as exc:
             QMessageBox.critical(self, "导出失败", str(exc))
@@ -788,6 +785,7 @@ class MainWindow(QWidget):
         self.b_export.setEnabled(False)
         self.banner.setText("等待检测")
         self.banner.setStyleSheet(CSS_IDLE)
+        self._pbar = 0
         self.pbar.setValue(0)
         self.log.clear()
         self.status.setText("就绪")
@@ -929,5 +927,5 @@ def main() -> int:
     return run()
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__":                                     # pragma: no cover
+    raise SystemExit(main())                                   # pragma: no cover

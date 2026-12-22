@@ -18,6 +18,7 @@ import os
 import re
 import socket
 
+from . import __version__
 from .models import ProxyInfo, ProxyKind
 
 _REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -153,8 +154,8 @@ def open_tunnel(proxy: ProxyInfo, target_host: str, target_port: int = 443,
     sock = socket.create_connection((phost, pport), timeout=timeout)
     try:
         req = ("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n"
-               "User-Agent: sitecheck/2.0\r\nProxy-Connection: keep-alive\r\n\r\n"
-               % (target_host, target_port, target_host, target_port))
+               "User-Agent: sitecheck/%s\r\nProxy-Connection: keep-alive\r\n\r\n"
+               % (target_host, target_port, target_host, target_port, __version__))
         sock.sendall(req.encode("latin-1"))
 
         buf = b""

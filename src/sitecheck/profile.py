@@ -17,6 +17,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
+from . import config as configmod
 from .exitcodes import EXIT_INCONCLUSIVE, EXIT_OK, EXIT_PARTIAL, exit_code_for_report
 from .models import Layer, Report
 
@@ -29,6 +30,9 @@ BUILTIN_PROFILES: dict[str, list[tuple[str, str]]] = {
         ("下载", "codeload.github.com"),
     ],
 }
+
+# SITECHECK_CONFIG 里可附加自定义画像
+BUILTIN_PROFILES.update(configmod.profiles())
 
 
 @dataclasses.dataclass

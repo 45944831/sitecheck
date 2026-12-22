@@ -169,10 +169,8 @@ def _write_family_outputs(report, args: argparse.Namespace, style: Style) -> Non
         _write_file(args.report, familycheckmod.render_text(report),
                     "Markdown 报告", style)
     if getattr(args, "html", ""):
-        html = ("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-                "<title>sitecheck family - %s</title></head>"
-                "<body style='margin:24px;background:#ffffff;'>%s</body></html>"
-                % (report.name, familycheckmod.render_html(report)))
+        html = rendermod.html_shell("sitecheck family - %s" % report.name,
+                                    familycheckmod.render_html(report))
         _write_file(args.html, html, "HTML 报告", style)
 
 
@@ -329,10 +327,8 @@ def _profile_flow(args: argparse.Namespace, style: Style) -> int:
         ok = _write_file(args.json, profilemod.render_json(result),
                          "JSON 报告", style) and ok
     if args.html:
-        page = ("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-                "<title>sitecheck - %s</title></head><body style='margin:24px;"
-                "background:#ffffff;'>%s</body></html>"
-                % (result.name, profilemod.render_html(result)))
+        page = rendermod.html_shell("sitecheck - %s" % result.name,
+                                    profilemod.render_html(result))
         ok = _write_file(args.html, page, "HTML 报告", style) and ok
 
     code = profilemod.exit_code_for_profile(result)
@@ -348,10 +344,8 @@ def _write_outputs(report, args: argparse.Namespace, style: Style) -> bool:
         ok = _write_file(args.json, rendermod.render_json(report),
                          "JSON 报告", style) and ok
     if args.html:
-        html = ("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-                "<title>sitecheck - %s</title></head><body style='margin:24px;"
-                "background:#ffffff;'>%s</body></html>"
-                % (report.domain, rendermod.render_html(report)))
+        html = rendermod.html_shell("sitecheck - %s" % report.domain,
+                                    rendermod.render_html(report))
         ok = _write_file(args.html, html, "HTML 报告", style) and ok
     return ok
 
@@ -372,11 +366,18 @@ def _apply_hosts_flow(report, args: argparse.Namespace, style: Style) -> int:
         print(style.red("\n没有可用结论，已中止，hosts 未改动。"))
         return 1
 
-    ips = args.ip or verdict.hosts_entry_ips or report.real_ips
+    # 唯一可信来源是通过证书校验的真实 IP。--ip 只是候选，绝不能因为
+    # 用户手填就绕过证书校验写 hosts（典型 DNS 污染场景恰恰是手填了假 IP）。
+    ips = list(report.real_ips)
     if not ips:
         print(style.red("\n没有可用于写入的真实 IP（候选均未通过证书校验）。"
                         "已中止，hosts 未改动。"))
         return 1
+    untrusted = [str(ip).strip() for ip in (args.ip or [])
+                 if str(ip).strip() not in ips]
+    if untrusted:
+        print(style.yellow("手动指定的 IP %s 未通过证书校验，已忽略，不会写入 hosts。"
+                           % "、".join(untrusted)))
 
     domain = report.domain
     try:

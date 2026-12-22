@@ -179,7 +179,6 @@ def _judge_impl(report: Report) -> Verdict:
         )
         verdict.hosts_advice, verdict.hosts_write_needed, verdict.hosts_entry_ips = \
             _hosts_advice_for_success(best, dns_ips, hosts_ips, domain)
-        report.tips = build_tips(report, best)
         return verdict
 
     # ---- 2. 链路通，但服务端拒绝
@@ -614,13 +613,22 @@ def build_cli_hint(report: Report, verdict: Verdict) -> str:
     return "指定可信 IP 重试：sitecheck %s --ip <IP>" % domain
 
 
-def judge(report: Report) -> Verdict:
-    """对外入口：判定 + 统一的下一步动作。
+def _tips_anchor(report: Report) -> Optional[ProbeResult]:
+    """挑一个作为优化建议依据的探针：优先有 HTTP 响应的证书匹配 IP。"""
+    served = [p for p in report.genuine_probes
+              if p.http and p.http.status is HttpStatus.OK]
+    pool = served or report.genuine_probes
+    return sorted(pool, key=lambda p: p.tcp_ms)[0] if pool else None
 
-    包一层而不是在每个 return 分支里填 fix_hint —— 分支有十个，
-    分散填写迟早会漏；这里集中保证每条结论都有动作。
+
+def judge(report: Report) -> Verdict:
+    """对外入口：判定 + 统一的下一步动作与补充信息。
+
+    包一层而不是在每个 return 分支里填 fix_hint / tips —— 分支有十个，
+    分散填写迟早会漏，也让 _judge_impl 保持无副作用的纯判定。
     """
     result = _judge_impl(report)
+    report.tips = build_tips(report, _tips_anchor(report), result.layer)
     if not result.fix_hint:
         result.fix_hint = build_fix_hint(report, result)
     if not result.cli_hint:

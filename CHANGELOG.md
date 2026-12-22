@@ -2,6 +2,43 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 2.0.6 — 2026-12-22
+
+在 v2.0.5 基础上完成两轮工作：① 对代码、测试、CI 与产物的 12 项优化空间逐条落地；② 迁移本地 `weaknet` / `perfara` 项目的测试方法做了一轮深度测试，新增 265 项测试并修复 6 个隐藏缺陷。判定树与退出码语义不变。
+
+### P0 正确性与安全
+- **中文 / IDN 域名**：新增 `domain.to_ascii()`，在 DNS 查询、TLS SNI、证书 SAN 匹配、hosts 读写、备用域名与远程情报源全线统一到 IDNA ASCII；`例子.测试` 不再被误判成证书不匹配 / DNS 污染。
+- **取消贯穿全阶段**：`_resolve_all()`、`_check_control()`、`_check_ipv6_outbound()`、备用域名探测与 `analyze()` 全部改为受控并发提交 + 阶段结束检查取消信号；取消后不再拉取远程情报或发起后续阶段。
+- **hosts 写入证书门禁**：CLI 与 GUI 的 `--apply-hosts` /「写入 hosts」一律只写 `report.real_ips`（通过证书校验的 IP），`--ip` 与手填 IP 不能绕过校验；未验证项会明确提示并忽略。
+
+### P1 稳定性、资源与测试盲区
+- **GUI 零测试已补齐**：新增 `tests/test_gui.py`，offscreen 覆盖窗口构造、进度、结果导出、CSV、取消、提权与 Worker；`sitecheck_gui` 从 0% → 100%（631 语句）。
+- **资源回收**：`http_probe()` 在 `wrap_socket` 失败时显式关闭裸 socket，避免 `--watch` 长期运行累积 fd。
+- **hosts 写入健壮性**：`restore()` 与 `apply()` 共用唯一临时文件 + `os.replace` 原子替换并保留原权限；备份前预检写权限/占用，无权限时不再生成无用备份或裁剪旧备份。
+- **导出安全**：统一 `render.html_shell()` 对标题转义；批量 CSV 改用 `csv.writer`，正确处理逗号 / 引号 / 换行。
+- **耗时优化**：`familycheck.check_domain()` 并发探测候选 IP 并加单域名预算；`dnsbench._bench_server()` 单台 14 次查询并发；`audit.run()` 按 `as_completed` 收割且保持行号对齐；GUI 进度条单调不减。
+
+### P2 工程化与可维护性
+- **构建产物**：`build.py` 每次打包只保留最近 2 份 `prev-*`，新增 `python build.py clean`。
+- **质量门禁**：CI 与 Release 增加 `ruff check .`、`mypy src`（dev 依赖加 mypy）及 `--cov=sitecheck --cov=sitecheck_gui --cov-fail-under=100`；CI 安装 PyQt5 与 Linux Qt 运行库。
+- **重复与过期内容**：`verdict._judge_impl()` 不再写 `report.tips`（改由 `judge()` 统一计算）；HTML 外壳与 Layer 中文标签全项目共用一份；DoH / 远程源 / CONNECT 的 User-Agent 统一取 `__version__`；v1.0 审查文档与旧 DNS 实测报告已标注历史存档。
+- **可配置清单**：新增 `SITECHECK_CONFIG` JSON 覆盖控制组、UDP / DoH 端点、远程 hosts 源、服务域名族与画像清单。
+- **验证**：520 项测试全过，`sitecheck` + `sitecheck_gui` 共 4468 语句 100% 覆盖，`ruff check .` 与 `mypy src` 全过。
+
+### 深度测试（迁移 weaknet / perfara 方法）
+新增 `test_property_invariants.py` / `test_deep_fuzz.py` / `test_fault_injection.py` / `test_quality_budget.py`，
+落地属性不变量、固定种子结构化 fuzz、故障注入、质量预算棘轮、防死测试、测试隔离守卫与产物差分冒烟 7 套方法。
+**发现并修复 6 个原有测试（含 100% 覆盖率）漏掉的缺陷**：
+- `to_ascii()` 遇 IDNA 拒绝标签时原样透出非 ASCII → 逐标签剥离，保证输出纯 ASCII 且幂等；
+- `build_query()` 遇非法域名抛 `UnicodeError` → 统一走逐标签回退，报文永不崩；
+- DoH 返回非 DNS 垃圾被当成 `NOERROR` → 校验 QR 位，非法报文降级 `rcode=-1`；
+- DNS TCP 半截长度前缀被误解析 → 长度不足/越界均降级；
+- `normalize_domain('[')` 幂等性破坏 → IPv6 分支要求同时有 `]`，端口分支要求纯数字；
+- `to_ascii()` 未剥离前导点 → `rstrip(".")` 改为 `strip(".")`。
+- 静默异常预算按文件锁定（16 处上限，只许减不许增），测试代码静态禁止写真实 hosts。
+
+- **最终验证**：785 项测试全过，双包 4473 语句 100% 覆盖，`ruff` / `mypy` 全绿；真实网络与打包产物冒烟通过。详见 `docs/深度测试报告.md`。
+
 ## 2.0.5 — 2026-12-09
 
 全量补齐此前分析出的检测手段与测试套件缺口。判定树、退出码语义与本机的 hosts 行为均不变；新增的诊断数据全部是旁证，不参与判定。

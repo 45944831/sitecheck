@@ -11,10 +11,12 @@
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from . import dns as dnsmod
 from . import probe as probemod
@@ -102,17 +104,47 @@ def check_domain(item: FamilyDomain, timeout: float = 4.0) -> DomainCheck:
         result.note = "没有可用候选 IP"
         return result
 
-    # 证书校验：系统解析当前 IP + 候选 IP 都测一遍
+    # 证书校验：系统解析当前 IP + 候选 IP 并发测，并给单域名设总预算，
+    # 避免 40 个域名 × 多个死 IP 串行累积成分钟级等待。
     to_test = list(dict.fromkeys(result.sys_ips + result.candidate_ips))
-    for ip in to_test:
-        tls = probemod.tls_probe(ip, item.domain, 443, timeout=timeout)
+    budget = min(max(timeout * 2.5, 6.0), 15.0)
+    deadline = time.monotonic() + budget
+    workers = min(4, len(to_test))
+
+    def check_ip(ip: str) -> tuple[bool, Any]:
+        left = max(0.05, min(timeout, deadline - time.monotonic()))
+        tls = probemod.tls_probe(ip, item.domain, 443, timeout=left)
         if not (tls.handshake_ok and tls.cert_match):
-            continue
-        if ip not in result.genuine_ips:
-            result.genuine_ips.append(ip)
-        http = probemod.http_probe(ip, item.domain, timeout=min(timeout, 5.0))
-        if http.usable and ip not in result.working_ips:
-            result.working_ips.append(ip)
+            return False, None
+        left = max(0.05, min(timeout, 5.0, deadline - time.monotonic()))
+        return True, probemod.http_probe(ip, item.domain, timeout=left)
+
+    pending = list(to_test)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    in_flight: dict = {}
+    truncated = False
+    try:
+        while pending or in_flight:
+            if time.monotonic() >= deadline:
+                truncated = True
+                break
+            while pending and len(in_flight) < workers:
+                ip = pending.pop(0)
+                in_flight[pool.submit(check_ip, ip)] = ip
+            finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED,
+                               timeout=max(0.01, deadline - time.monotonic()))
+            for future in finished:
+                ip = in_flight.pop(future)
+                try:
+                    genuine, http = future.result()
+                except Exception:                     # noqa: BLE001 - 单 IP 失败不影响其余
+                    continue
+                if genuine and ip not in result.genuine_ips:
+                    result.genuine_ips.append(ip)
+                if http and http.usable and ip not in result.working_ips:
+                    result.working_ips.append(ip)
+    finally:
+        pool.shutdown(wait=not truncated, cancel_futures=truncated)
 
     if not result.genuine_ips:
         result.status = "unusable"

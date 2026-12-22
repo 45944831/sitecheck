@@ -26,6 +26,7 @@ from typing import Optional
 
 from . import proxy as proxymod
 from .attribution import classify_chain_error
+from .domain import to_ascii
 from .models import HttpResult, HttpStatus, ProxyInfo, TcpStatus, TlsResult, TlsStatus
 
 DEFAULT_TIMEOUT = 8.0
@@ -57,11 +58,11 @@ def cert_matches(host: str, san: Iterable[str]) -> bool:
         evilexample.com   -> 不匹配（v1.0 的 endswith("example.com") 会误判为匹配）
         a.b.example.com   -> 不匹配（跨了多级）
     """
-    host = host.lower().rstrip(".")
+    host = to_ascii(host)
     if not host:
         return False
     for raw in san:
-        name = str(raw).lower().rstrip(".")
+        name = to_ascii(str(raw))
         if not name:
             continue
         if name.startswith("*."):
@@ -141,7 +142,7 @@ def _peercert_dict(tls_sock: ssl.SSLSocket) -> dict:
                 fh.write(pem)
             # ssl 没有公开的 DER 解码 API；_test_decode_cert 是 CPython
             # 自带且长期稳定可用的方案，避免为此引入 cryptography 依赖。
-            return ssl._ssl._test_decode_cert(path) or {}  # noqa: SLF001
+            return ssl._ssl._test_decode_cert(path) or {}  # noqa: SLF001  # type: ignore[attr-defined]
         finally:
             try:
                 os.unlink(path)
@@ -346,6 +347,12 @@ def http_probe(ip: str, host: str, path: str = "/", port: int = 443,
         try:
             tls_sock = ctx.wrap_socket(sock, server_hostname=host)
         except (ssl.SSLError, OSError) as exc:
+            # wrap_socket 失败不保证底层连接已被关闭；--watch 长期运行
+            # 会在这里慢慢累积文件描述符，必须显式回收。
+            try:
+                sock.close()
+            except OSError:
+                pass
             return HttpResult(status=HttpStatus.NO_RESPONSE, via=via,
                               total_ms=(time.perf_counter() - t0) * 1000,
                               detail="TLS 建立失败：%s" % str(exc)[:60])

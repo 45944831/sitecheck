@@ -234,14 +234,14 @@ def test_alt_domains(monkeypatch):
     seen = []
     monkeypatch.setattr(altdomains, "probe_alt_domain", lambda d: AltDomain(d))
     monkeypatch.setattr(altdomains, "wait",
-                        lambda futures, timeout: (set(), set(futures)))
+                        lambda futures, **_k: (set(), set(futures)))
     got = altdomains.probe_alt_domains(
         "example.com", ["www.example.com"], budget=0.1,
         progress=lambda *a: seen.append(a))
     assert seen and got[0].detail == "探测超时，未得出结论"
 
     monkeypatch.setattr(altdomains, "wait",
-                        lambda futures, timeout: (set(futures), set()))
+                        lambda futures, **_k: (set(futures), set()))
     monkeypatch.setattr(altdomains, "probe_alt_domain",
                         lambda d: AltDomain(d, True, "1.2.3.4", "正常"))
     got = altdomains.probe_alt_domains("example.com", ["www.example.com"])

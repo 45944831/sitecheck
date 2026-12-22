@@ -337,8 +337,8 @@ def test_apply_hosts_flow_no_verdict_or_ips(capsys):
 def test_apply_hosts_flow_invalid_ip_and_plan(monkeypatch, capsys):
     from sitecheck.hosts import HostsError
 
-    rep = make_report(verdict=Verdict(layer=Layer.UNKNOWN, headline="?",
-                                      hosts_entry_ips=["1.2.3.4"]))
+    rep = make_report(real_ips=["1.2.3.4"],
+                      verdict=Verdict(layer=Layer.UNKNOWN, headline="?"))
     monkeypatch.setattr(cli.hostsmod, "validate_ips", lambda _ips: (_ for _ in ()).throw(
         HostsError("非法 IP")))
     assert cli._apply_hosts_flow(rep, parse("check", "example.com"), cli.Style(False)) == 1
@@ -355,8 +355,8 @@ def test_apply_hosts_flow_invalid_ip_and_plan(monkeypatch, capsys):
 def test_apply_hosts_flow_apply_error_and_success(monkeypatch, capsys):
     from sitecheck.hosts import HostsError
 
-    rep = make_report(verdict=Verdict(layer=Layer.UNKNOWN, headline="?",
-                                      hosts_entry_ips=["1.2.3.4"]))
+    rep = make_report(real_ips=["1.2.3.4"],
+                      verdict=Verdict(layer=Layer.UNKNOWN, headline="?"))
     monkeypatch.setattr(cli.hostsmod, "validate_ips", lambda ips: ips)
     monkeypatch.setattr(cli.hostsmod, "plan", lambda *_a: ([], []))
     monkeypatch.setattr(cli.hostsmod, "apply", lambda *_a: (_ for _ in ()).throw(

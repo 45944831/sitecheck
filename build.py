@@ -4,6 +4,7 @@
 用法：
     python build.py              -> onedir 模式（默认，启动约 0.5~1 秒）
     python build.py onefile      -> 单文件模式（每次启动要解压约 98MB，实测 23~35 秒）
+    python build.py clean        -> 清理 build/ 与 dist/ 下的构建产物
 
 为什么默认 onedir：
     onefile 每次启动都要把全部依赖解压到临时目录再加载，Qt 依赖体积大且要被
@@ -73,8 +74,14 @@ PRUNE_QT_PLUGINS = [
     "imageformats/qwbmp.dll",
     "imageformats/qicns.dll",
 ]
-# 应用从未安装 QTranslator，Qt 自带的 .qm 一律用不到
-PRUNE_QT_DIRS = ["translations"]
+# 应用从未安装 QTranslator，Qt 自带的 .qm 一律用不到。
+# 受限环境（如启用了批量删除防护）可设 SITECHECK_PRUNE_QT_DIRS=0 跳过目录级裁剪，
+# 避免 rmtree 删除上百个 .qm 触发拦截；产物仍完整可用，只是多留约几 MB 翻译文件。
+PRUNE_QT_DIRS = (["translations"]
+                 if os.environ.get("SITECHECK_PRUNE_QT_DIRS", "1") != "0" else [])
+# 每次打包前的 rename 备份只保留最近两份，避免长期累积上 GB；
+# 可用 SITECHECK_PREV_KEEP 调整（例如受限环境下设为较大值跳过清理）。
+PREV_KEEP = int(os.environ.get("SITECHECK_PREV_KEEP") or 2)
 
 
 def find_pyinstaller() -> list[str] | None:
@@ -143,6 +150,44 @@ def prepare_dist(target: str) -> None:
         print("       旧产物已移至 %s" % os.path.relpath(backup, ROOT))
     except OSError as exc:
         print("       [警告] 旧产物无法移走（%s），将交由 PyInstaller 处理" % exc)
+    _prune_prev_builds(PREV_KEEP)
+
+
+def _prune_prev_builds(keep: int = PREV_KEEP) -> None:
+    """只保留最近 keep 份 prev-* 历史产物。清理失败只提示、不中断构建。"""
+    root = os.path.join(ROOT, "build")
+    if not os.path.isdir(root):
+        return
+    old_dirs = [os.path.join(root, name) for name in os.listdir(root)
+                if name.startswith("prev-")
+                and os.path.isdir(os.path.join(root, name))]
+    old_dirs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for path in old_dirs[keep:]:
+        try:
+            shutil.rmtree(path)
+            print("       已清理旧产物 %s" % os.path.relpath(path, ROOT))
+        except OSError as exc:
+            print("       [提示] 无法清理旧产物 %s（%s）"
+                  % (os.path.relpath(path, ROOT), exc))
+
+
+def _clean_builds() -> int:
+    """删除 build/ 与 dist/ 目录，返回清理掉的目录数。"""
+    count = 0
+    for name in ("build", "dist"):
+        path = os.path.join(ROOT, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            count += 1
+            print("       已清理 %s/" % name)
+        except OSError as exc:
+            print("       [警告] 无法清理 %s（%s）" % (name, exc))
+    return count
 
 
 def _configure_stdio() -> None:
@@ -162,7 +207,12 @@ def _configure_stdio() -> None:
 
 def main() -> int:
     _configure_stdio()
-    mode = "onefile" if len(sys.argv) > 1 and sys.argv[1].lower() == "onefile" else "onedir"
+    arg = sys.argv[1].lower() if len(sys.argv) > 1 else "onedir"
+    if arg == "clean":
+        removed = _clean_builds()
+        print("[完成] 已清理 %d 项构建产物" % removed)
+        return 0
+    mode = "onefile" if arg == "onefile" else "onedir"
 
     pyinstaller = find_pyinstaller()
     if not pyinstaller:

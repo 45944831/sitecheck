@@ -7,6 +7,7 @@ HTML 直接生成，不再像 v1.0 那样先写 Markdown 再用手写解析器�
 from __future__ import annotations
 
 import dataclasses
+import html
 import json
 from enum import Enum
 from typing import Any
@@ -35,8 +36,12 @@ _LAYER_LABEL = {
 }
 
 
-def _layer_label(layer: Layer) -> str:
+def layer_label(layer: Layer) -> str:
+    """判定层中文名。CLI / GUI / 报告共用一份，避免两边文案漂移。"""
     return _LAYER_LABEL.get(layer, layer.value)
+
+
+_layer_label = layer_label
 
 
 def _fmt_ips(ips: list[str], limit: int = 6) -> str:
@@ -360,10 +365,10 @@ def render_markdown(report: Report) -> str:
     # ---- 控制组
     add("## 控制组（探测可信度）")
     add("")
-    for item in report.control:
-        add("- %s（%s）：%s%s" % (item.host, item.ip,
-                                 "通" if item.ok else "不通",
-                                 "" if item.ok else "　— " + item.detail))
+    for ctrl in report.control:
+        add("- %s（%s）：%s%s" % (ctrl.host, ctrl.ip,
+                                 "通" if ctrl.ok else "不通",
+                                 "" if ctrl.ok else "　— " + ctrl.detail))
     if report.control_all_failed:
         add("")
         add("> [!] 控制组全部不通，说明本机出网受限，"
@@ -507,6 +512,14 @@ def _layer_color(layer: Layer) -> str:
     if layer is Layer.INCONCLUSIVE:
         return "#6b4fa8"
     return "#b26a00"
+
+
+def html_shell(title: str, body: str) -> str:
+    """统一的 HTML 报告外壳。标题必须转义，避免域名/服务名里的字符破坏页面。"""
+    return ("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            "<title>%s</title></head><body style='margin:24px;"
+            "background:#ffffff;'>%s</body></html>"
+            % (html.escape(str(title)), body))
 
 
 def render_html(report: Report, compact: bool = False) -> str:
@@ -672,12 +685,12 @@ def render_html(report: Report, compact: bool = False) -> str:
     # 控制组
     add("<h3 style='margin:14px 0 6px;font-size:11pt;'>控制组（探测可信度）</h3>")
     add("<div style='font-size:9pt;'>")
-    for item in report.control:
+    for ctrl in report.control:
         mark = ("<span style='color:#1d9e75;font-weight:bold;'>通</span>"
-                if item.ok else
+                if ctrl.ok else
                 "<span style='color:#c0392b;font-weight:bold;'>不通</span>")
-        detail = "" if item.ok else "　<span style='color:#7c848e;'>%s</span>" % _esc(item.detail)
-        add("<div>%s（%s）：%s%s</div>" % (_esc(item.host), _esc(item.ip), mark, detail))
+        detail = "" if ctrl.ok else "　<span style='color:#7c848e;'>%s</span>" % _esc(ctrl.detail)
+        add("<div>%s（%s）：%s%s</div>" % (_esc(ctrl.host), _esc(ctrl.ip), mark, detail))
     add("</div>")
     if report.control_all_failed:
         add("<div style='background:#fdf3e3;border-left:3px solid #b26a00;"

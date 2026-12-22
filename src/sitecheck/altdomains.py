@@ -12,11 +12,14 @@
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor, wait
+import time
+from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Optional
 
 from . import dns as dnsmod
 from . import probe as probemod
+from .domain import to_ascii
 from .models import AltDomain
 
 # 这些后缀本身不是注册域：foo.github.io 和 bar.github.io 是不同站点。
@@ -32,7 +35,7 @@ ALT_TIMEOUT = 3.0
 
 
 def _normalize(domain: str) -> str:
-    return domain.strip().lower().rstrip(".")
+    return to_ascii(domain)
 
 
 def _is_ip(text: str) -> bool:
@@ -111,10 +114,13 @@ def probe_alt_domain(domain: str, timeout: float = ALT_TIMEOUT) -> AltDomain:
 
 
 def probe_alt_domains(target: str, san: Iterable[str], budget: float = 6.0,
-                      progress=None) -> list[AltDomain]:
-    """并发探测同站备用域名，总耗时受 budget 约束。
+                      progress=None,
+                      should_stop: Optional[Callable[[], bool]] = None
+                      ) -> list[AltDomain]:
+    """并发探测同站备用域名，总耗时受 budget 约束，取消时立即停止提交。
 
-    超时的域名不脑补结论，直接丢弃 —— 报告里只列有证据的条目。
+    超时的域名保留为「无法判定」：让用户知道证书覆盖了它，只是没测出来；
+    不脑补可用/不可用结论。
     """
     domains = extract_alt_domains(target, san)
     if not domains:
@@ -124,21 +130,39 @@ def probe_alt_domains(target: str, san: Iterable[str], budget: float = 6.0,
 
     found: dict[str, AltDomain] = {}
     workers = min(4, len(domains))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(probe_alt_domain, d): d for d in domains}
-        done, pending = wait(futures, timeout=max(budget, 0.1))
-        for future in done:
-            try:
-                result = future.result()
-            except Exception:                         # noqa: BLE001
-                result = None
-            if result:
-                found[result.domain] = result
-        # 超时的也保留为「无法判定」：让用户知道证书覆盖了它，只是没测出来。
-        # 直接丢掉会让报告看起来只有一两个备用域名，掩盖了真实覆盖情况。
-        for future in pending:
-            future.cancel()
-            domain = futures[future]
-            found[domain] = AltDomain(domain, None, detail="探测超时，未得出结论")
+    stop_at = time.monotonic() + max(budget, 0.1)
+    pending = list(domains)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    in_flight: dict = {}
+    reason = ""
+    try:
+        while pending or in_flight:
+            if should_stop is not None and should_stop():
+                reason = "检测中断"
+                break
+            left = stop_at - time.monotonic()
+            if left <= 0:
+                reason = "探测超时"
+                break
+            while pending and len(in_flight) < workers:
+                domain = pending.pop(0)
+                in_flight[pool.submit(probe_alt_domain, domain)] = domain
+            finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED,
+                               timeout=left)
+            for future in finished:
+                domain = in_flight.pop(future)
+                try:
+                    result = future.result()
+                except Exception:                     # noqa: BLE001
+                    result = None
+                if result:
+                    found[domain] = result
+    finally:
+        truncated = bool(reason)
+        pool.shutdown(wait=not truncated, cancel_futures=truncated)
+
+    if reason:
+        for domain in pending + list(in_flight.values()):
+            found[domain] = AltDomain(domain, None, detail="%s，未得出结论" % reason)
     # 按提取顺序输出，保证报告稳定
     return [found[d] for d in domains if d in found]

@@ -17,12 +17,16 @@ import ipaddress
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from .domain import to_ascii
 
 
 def _is_windows() -> bool:
@@ -158,9 +162,9 @@ def parse_entries(path: Path = HOSTS_PATH) -> list[dict]:
 
 def find_entries(domain: str, path: Path = HOSTS_PATH) -> list[tuple[int, str]]:
     """该域名在 hosts 里的条目 [(行号, IP)]。"""
-    target = domain.lower()
+    target = to_ascii(domain)
     return [(e["line"], e["ip"]) for e in parse_entries(path)
-            if e["host"] == target]
+            if to_ascii(e["host"]) == target]
 
 
 def _is_mapping_for(line: str, domain: str) -> bool:
@@ -170,7 +174,8 @@ def _is_mapping_for(line: str, domain: str) -> bool:
     parts = code.split()
     if len(parts) < 2:
         return False
-    return any(name.lower() == domain.lower() for name in parts[1:])
+    target = to_ascii(domain)
+    return any(to_ascii(name) == target for name in parts[1:])
 
 
 # ---------------------------------------------------------------- 校验
@@ -245,16 +250,58 @@ def list_backups() -> list[Path]:
                   key=lambda p: p.name, reverse=True)
 
 
+def _check_writable(path: Path) -> None:
+    """备份前预检写权限/占用，避免无权限时白生成并裁剪一份备份。
+
+    用 rb+ 打开而不改动内容：Windows 上缺少管理员权限会抛 WinError 5，
+    被杀软/其他 hosts 工具占用会抛 WinError 32，两者都能提前区分。
+    """
+    try:
+        with open(path, "rb+"):
+            return
+    except PermissionError as exc:
+        if _blocked_reason(exc) == "in-use":
+            code = getattr(exc, "winerror", None) or getattr(exc, "errno", "?")
+            raise HostsError(
+                "hosts 文件被其他程序占用（错误码 %s），请关闭后重试，hosts 未改动"
+                % code) from exc
+        raise HostsError("NEED_ADMIN") from None
+    except OSError:
+        return                         # 其它异常交给后续读取/写入流程处理
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """同目录唯一临时文件 + os.replace，避免并发互相踩踏与半截写入。"""
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".sitecheck-",
+                                    suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try:
+            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def restore(backup_path: Path, path: Path = HOSTS_PATH) -> str:
     """从备份还原。还原前会先把当前状态再备份一次，防止还原错了没退路。"""
     if not backup_path.exists():
         raise HostsError("备份文件不存在：%s" % backup_path)
+    _check_writable(path)
     try:
         safety = backup(path, keep=[backup_path])
     except OSError as exc:
         raise HostsError("还原前备份失败，已中止：%s" % exc) from exc
     try:
-        shutil.copy2(backup_path, path)
+        _atomic_write(path, backup_path.read_bytes())
     except PermissionError:
         raise HostsError("NEED_ADMIN") from None
     except OSError as exc:
@@ -266,6 +313,7 @@ def restore(backup_path: Path, path: Path = HOSTS_PATH) -> str:
 
 def plan(domain: str, ips: list[str], path: Path = HOSTS_PATH) -> tuple[list[tuple[int, str]], list[str]]:
     """预演改动：返回 (将被替换的旧行 [(行号, 原文)], 将新增的行)。"""
+    domain = to_ascii(domain)
     try:
         text, _enc = read_text(path)
     except OSError:
@@ -282,6 +330,7 @@ def apply(domain: str, ips: list[str], path: Path = HOSTS_PATH) -> tuple[str, Op
 
     流程：校验 IP -> 读原文件 -> 备份 -> 原子替换 -> 返回
     """
+    domain = to_ascii(domain)
     ips = validate_ips(ips)
 
     try:
@@ -291,6 +340,7 @@ def apply(domain: str, ips: list[str], path: Path = HOSTS_PATH) -> tuple[str, Op
 
     newline = detect_newline(text)
     lines = text.splitlines()
+    _check_writable(path)
 
     try:
         bak = backup(path)
@@ -303,15 +353,9 @@ def apply(domain: str, ips: list[str], path: Path = HOSTS_PATH) -> tuple[str, Op
         kept.pop()
     out = newline.join(kept + added) + newline
 
-    tmp = path.with_name(path.name + ".sitecheck.tmp")
     try:
-        tmp.write_text(out, encoding=encoding, newline="")
-        os.replace(tmp, path)
+        _atomic_write(path, out.encode(encoding))
     except PermissionError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         if _blocked_reason(exc) == "in-use":
             code = getattr(exc, "winerror", None) or getattr(exc, "errno", "?")
             raise HostsError(
@@ -320,10 +364,6 @@ def apply(domain: str, ips: list[str], path: Path = HOSTS_PATH) -> tuple[str, Op
                 % (code, bak)) from exc
         raise HostsError("NEED_ADMIN") from None
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise HostsError("写入失败：%s（备份在 %s）" % (exc, bak)) from exc
 
     return "已写入 %d 条映射（编码 %s）" % (len(added), encoding), bak
@@ -378,7 +418,7 @@ def flush_dns() -> tuple[bool, str]:
 
 def is_admin() -> bool:
     if not _is_windows():
-        return os.geteuid() == 0
+        return os.geteuid() == 0                  # type: ignore[attr-defined]
     try:
         import ctypes
         return bool(ctypes.windll.shell32.IsUserAnAdmin())

@@ -11,16 +11,18 @@ from __future__ import annotations
 import ipaddress
 import time
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from typing import Optional
 
 from . import altdomains as altmod
+from . import config as configmod
 from . import dns as dnsmod
 from . import hosts as hostsmod
 from . import probe as probemod
 from . import proxy as proxymod
 from . import verdict as verdictmod
+from .domain import to_ascii
 from .models import (
     ControlResult,
     DnsResult,
@@ -46,11 +48,14 @@ REDIRECT_TIMEOUT = 2.0          # 重定向跟随单跳上限，旁证不拖慢�
 # 用多个不同运营商的站点，任一 TLS 握手成功即认为出网正常。
 # v1.0 把 GitHub 的 IP 硬编码成 20.205.243.166，该 IP 早已失效，
 # 控制组形同虚设 —— 这里改为运行时解析，不写死任何 IP。
-CONTROLS: list[tuple[str, str]] = [
+DEFAULT_CONTROLS: list[tuple[str, str]] = [
     ("www.baidu.com", "百度"),
     ("www.qq.com", "腾讯"),
     ("www.cloudflare.com", "Cloudflare"),
 ]
+# 允许 SITECHECK_CONFIG 覆盖；测试中 monkeypatch CONTROLS 仍然有效
+CONTROLS: list[tuple[str, str]] = configmod.pairs(
+    configmod.load().get("controls"), DEFAULT_CONTROLS)
 
 # 进度回调：(阶段名, 描述, 已完成, 总数)
 ProgressFn = Callable[[str, str, int, int], None]
@@ -87,17 +92,21 @@ def normalize_domain(raw: str) -> str:
     value = value.replace("https://", "").replace("http://", "")
     value = value.split("/")[0].split("?")[0].split("#")[0]
     value = value.split("@")[-1]          # 去掉 user:pass@
-    if value.startswith("["):             # [::1]:443
+    if value.startswith("[") and "]" in value:   # [::1]:443
         value = value[1:].split("]")[0]
-    elif value.count(":") == 1:           # host:443
+    elif value.count(":") == 1 and value.rsplit(":", 1)[1].isdigit():  # host:443
         value = value.split(":")[0]
-    return value.strip().strip(".").lower()
+    # 统一到 IDNA ASCII：DNS 报文、TLS SNI、hosts 与证书 SAN 都用 punycode
+    return to_ascii(value)
 
 
 # ---------------------------------------------------------------- DNS 阶段
 
 def _resolve_all(domain: str, timeout: float, progress: ProgressFn,
-                 stage: str) -> tuple[list[DnsResult], list[DnsResult]]:
+                 stage: str, deadline: Optional[float] = None,
+                 should_stop: Optional[StopFn] = None
+                 ) -> tuple[list[DnsResult], list[DnsResult]]:
+    """并发查询 UDP / DoH，取消或整体超时立即停止提交新查询。"""
     servers = dnsmod.UDP_RESOLVERS
     endpoints = dnsmod.DOH_ENDPOINTS
     total = len(servers) + len(endpoints)
@@ -105,31 +114,40 @@ def _resolve_all(domain: str, timeout: float, progress: ProgressFn,
     udp_results: list[DnsResult] = []
     doh_results: list[DnsResult] = []
     done = 0
+    pending: list[tuple[str, str, str, float]] = []
+    pending.extend(("udp", srv, name, timeout) for srv, name in servers)
+    pending.extend(("doh", ep, name, timeout * 1.5) for ep, name in endpoints)
 
-    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total)) as pool:
-        udp_futures = {
-            pool.submit(dnsmod.query_server, srv, name, domain, timeout): ("udp", srv, name)
-            for srv, name in servers
-        }
-        doh_futures = {
-            pool.submit(dnsmod.query_doh, ep, name, domain, timeout * 1.5): ("doh", ep, name)
-            for ep, name in endpoints
-        }
-
-        for future in as_completed(list(udp_futures) + list(doh_futures)):
-            kind, addr, name = (udp_futures | doh_futures)[future]
-            done += 1
-            try:
-                result = future.result(timeout=timeout * 3)
-            except Exception as exc:                       # noqa: BLE001 - 单个服务器失败不影响整体
-                result = DnsResult(server=addr, name=name,
-                                   status=dnsmod.DnsStatus.ERROR,
-                                   transport=kind, error=str(exc)[:60])
-            if kind == "udp":
-                udp_results.append(result)
-            else:
-                doh_results.append(result)
-            progress(stage, "查询 DNS：%s" % name, done, total)
+    pool = ThreadPoolExecutor(max_workers=min(MAX_WORKERS, max(1, total)))
+    in_flight: dict = {}
+    truncated = False
+    try:
+        while pending or in_flight:
+            if _stop_reason(deadline, should_stop):
+                truncated = True
+                break
+            while pending and len(in_flight) < MAX_WORKERS:
+                kind, addr, name, budget = pending.pop(0)
+                fn = dnsmod.query_server if kind == "udp" else dnsmod.query_doh
+                in_flight[pool.submit(fn, addr, name, domain, budget)] = (
+                    kind, addr, name)
+            finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
+            for future in finished:
+                kind, addr, name = in_flight.pop(future)
+                done += 1
+                try:
+                    result = future.result(timeout=timeout * 3)
+                except Exception as exc:                   # noqa: BLE001 - 单个服务器失败不影响整体
+                    result = DnsResult(server=addr, name=name,
+                                       status=dnsmod.DnsStatus.ERROR,
+                                       transport=kind, error=str(exc)[:60])
+                if kind == "udp":
+                    udp_results.append(result)
+                else:
+                    doh_results.append(result)
+                progress(stage, "查询 DNS：%s" % name, done, total)
+    finally:
+        pool.shutdown(wait=not truncated, cancel_futures=truncated)
 
     udp_results.sort(key=lambda r: (not r.ok, r.ms))
     doh_results.sort(key=lambda r: (not r.ok, r.ms))
@@ -158,7 +176,9 @@ def _control_ips(host: str, timeout: float) -> list[str]:
 
 def _check_control(domain: str, timeout: float, progress: ProgressFn,
                    stage: str,
-                   proxy_info: Optional[ProxyInfo] = None) -> list[ControlResult]:
+                   proxy_info: Optional[ProxyInfo] = None,
+                   deadline: Optional[float] = None,
+                   should_stop: Optional[StopFn] = None) -> list[ControlResult]:
     """控制组：DNS → TLS 握手。TLS 能完成才说明出网通道完整（含 SNI 未被拦）。
 
     直连不通但配置了可隧道的代理时，再经代理复核一次：浏览器走代理
@@ -195,25 +215,38 @@ def _check_control(domain: str, timeout: float, progress: ProgressFn,
             return ControlResult(host=host, ip="-", ok=False,
                                  detail=str(exc)[:50])
 
-    with ThreadPoolExecutor(max_workers=total) as pool:
-        futures = {pool.submit(check_one, h, label): (h, label)
-                   for h, label in CONTROLS}
-        for future in as_completed(futures):
-            host, label = futures[future]
-            done += 1
-            try:
-                results.append(future.result(timeout=timeout * 2))
-            except Exception as exc:                      # noqa: BLE001
-                results.append(ControlResult(host=host, ip="-", ok=False,
-                                             detail=str(exc)[:50]))
-            progress(stage, "控制组：%s" % label, done, total)
+    pending = list(CONTROLS)
+    pool = ThreadPoolExecutor(max_workers=min(MAX_WORKERS, max(1, total)))
+    in_flight: dict = {}
+    truncated = False
+    try:
+        while pending or in_flight:
+            if _stop_reason(deadline, should_stop):
+                truncated = True
+                break
+            while pending and len(in_flight) < MAX_WORKERS:
+                host, label = pending.pop(0)
+                in_flight[pool.submit(check_one, host, label)] = (host, label)
+            finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
+            for future in finished:
+                host, label = in_flight.pop(future)
+                done += 1
+                try:
+                    results.append(future.result(timeout=timeout * 2))
+                except Exception as exc:                  # noqa: BLE001
+                    results.append(ControlResult(host=host, ip="-", ok=False,
+                                                 detail=str(exc)[:50]))
+                progress(stage, "控制组：%s" % label, done, total)
+    finally:
+        pool.shutdown(wait=not truncated, cancel_futures=truncated)
 
     order = {h: i for i, (h, _l) in enumerate(CONTROLS)}
     results.sort(key=lambda r: order.get(r.host, 99))
     return results
 
 
-def _check_ipv6_outbound(timeout: float, v6_candidates: list[str] | None = None) -> Optional[bool]:
+def _check_ipv6_outbound(timeout: float, v6_candidates: list[str] | None = None,
+                         should_stop: Optional[StopFn] = None) -> Optional[bool]:
     """探测本机是否有 IPv6 出口。
 
     用已知可达的公共 IPv6 地址（控制站点 / 解析出的 AAAA）做 TCP 探测：
@@ -225,6 +258,8 @@ def _check_ipv6_outbound(timeout: float, v6_candidates: list[str] | None = None)
     # 兜底：一批稳定的公共 IPv6（DNS over HTTPS 服务商），与被测目标无关
     targets += ["2606:4700:4700::1111", "2001:4860:4860::8888"]
     for addr in targets:
+        if should_stop is not None and _stop_reason(None, should_stop):
+            break
         if ":" not in addr:
             continue
         try:
@@ -521,7 +556,7 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
         budget = _remaining(deadline, timeout)
         if budget > 0.1:
             report.dns, report.doh = _resolve_all(domain, budget, progress,
-                                                  "DNS 解析")
+                                                  "DNS 解析", deadline, should_stop)
         else:
             aborted = _stop_reason(deadline, should_stop) or "整体超时"
 
@@ -532,7 +567,8 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
         budget = _remaining(deadline, timeout)
         if budget > 0.1:
             report.control = _check_control(domain, budget, progress,
-                                            "出网校验", report.proxy)
+                                            "出网校验", report.proxy,
+                                            deadline, should_stop)
             # IPv6 出口归因：只在候选里确实出现 AAAA 记录时才测，省一次网络往返
             resolved = _all_resolved_ips(report)
             if any(":" in ip for ip in resolved):
@@ -541,6 +577,8 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
                     # 用控制站点解析出的 AAAA 作对照，不用目标域名自己的地址
                     v6_refs: list[str] = []
                     for host, _label in CONTROLS:
+                        if _stop_reason(deadline, should_stop):
+                            break
                         try:
                             ans = dnsmod.query_server("223.5.5.5", "阿里", host, v6budget)
                             v6_refs.extend(ans.ipv6)
@@ -548,12 +586,16 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
                                 break
                         except Exception:               # noqa: BLE001
                             continue
-                    report.ipv6_outbound = _check_ipv6_outbound(v6budget, v6_refs)
+                    report.ipv6_outbound = _check_ipv6_outbound(
+                        v6budget, v6_refs, should_stop)
+            stopped = _stop_reason(deadline, should_stop)
+            if stopped:
+                aborted = stopped
         else:
             aborted = _stop_reason(deadline, should_stop) or "整体超时"
 
-    # 候选 IP
-    candidates = collect_candidates(report, extra_ips)
+    # 候选 IP（已取消时不再拉取远程情报，避免白等网络超时）
+    candidates = [] if aborted else collect_candidates(report, extra_ips)
 
     # 逐 IP 探测
     if not aborted:
@@ -612,7 +654,7 @@ def analyze(domain: str, extra_ips: Optional[list[str]] = None,
             budget = _remaining(deadline, 6.0)
             if budget > 0.5:
                 report.alt_domains = altmod.probe_alt_domains(
-                    domain, primary.tls.san, budget, progress)
+                    domain, primary.tls.san, budget, progress, should_stop)
 
     # 抖动检测：同一 IP 在不同探测阶段得出相反结论时，不能把单次失败
     # 当成稳定的阻断。用主探测与备用域名探测的已有结果交叉比对，零额外请求。
@@ -639,7 +681,8 @@ def _collect_diagnostics(report: Report,
     primary = _primary(report)
 
     # 1) HTTP 阶段解析链核对：浏览器真正会连的 IP 与工具测的 IP 是否一致。
-    if primary and report.verdict and report.verdict.layer is Layer.SUCCESS:
+    if (primary and report.verdict
+            and report.verdict.layer is Layer.SUCCESS and not aborted):
         report.dns_recheck = diagmod.recheck_resolution(report.domain, primary.ip)
 
     # 2) IPv6 happy-eyeballs：双栈站点浏览器先试 IPv6 的行为提示。

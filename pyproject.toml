@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sitecheck"
-version = "2.0.5"
+version = "2.0.6"
 description = "网站直连检测工具：逐层定位为什么打不开，只在 hosts 真能解决时才建议改 hosts"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ dependencies = []
 
 [project.optional-dependencies]
 gui = ["PyQt5>=5.15"]
-dev = ["pytest>=7.4", "pytest-cov>=5", "ruff>=0.4"]
+dev = ["pytest>=7.4", "pytest-cov>=5", "ruff>=0.4", "mypy>=1.10"]
 
 [project.scripts]
 sitecheck = "sitecheck.cli:main"
@@ -61,3 +61,15 @@ ignore = ["E501", "B008", "UP031", "UP009", "UP045"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+
+# PyQt5 不提供类型存根：Qt 枚举由 sip 在运行时注入，QHeaderView() /
+# verticalScrollBar() 声明可选但实际非 None。这里统一豁免，避免几十处噪声 ignore。
+[[tool.mypy.overrides]]
+module = "sitecheck_gui.*"
+disable_error_code = ["attr-defined", "union-attr"]

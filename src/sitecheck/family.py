@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import dataclasses
 
+from . import config as configmod
+
 # (域名, 中文标签, 用途分组, 是否适合写入 hosts)
 # fixable=False 的都是第三方 CDN，仅检测展示，不参与批量写入。
 _GITHUB_DOMAINS: list[tuple[str, str, str, bool]] = [
@@ -74,6 +76,12 @@ _GITHUB_DOMAINS: list[tuple[str, str, str, bool]] = [
 
 BUILTIN_FAMILIES: dict[str, str] = {"github": "GitHub 全家桶"}
 
+# SITECHECK_CONFIG 里可附加自定义服务族，不覆盖内置 github
+CUSTOM_FAMILIES: dict[str, list[tuple[str, str, str, bool]]] = configmod.families()
+BUILTIN_FAMILIES.update(configmod.family_labels(CUSTOM_FAMILIES))
+BUILTIN_FAMILIES.update({name: name for name in CUSTOM_FAMILIES
+                         if name not in BUILTIN_FAMILIES})
+
 
 @dataclasses.dataclass(frozen=True)
 class FamilyDomain:
@@ -85,10 +93,11 @@ class FamilyDomain:
 
 def domains_for(name: str) -> list[FamilyDomain]:
     """取某个服务的域名族。未知名返回空列表。"""
-    if name.lower() != "github":
-        return []
-    return [FamilyDomain(d, label, group, fixable)
-            for d, label, group, fixable in _GITHUB_DOMAINS]
+    key = name.lower()
+    if key == "github":
+        return [FamilyDomain(d, label, group, fixable)
+                for d, label, group, fixable in _GITHUB_DOMAINS]
+    return [FamilyDomain(*row) for row in CUSTOM_FAMILIES.get(key, [])]
 
 
 def available_families() -> list[str]:

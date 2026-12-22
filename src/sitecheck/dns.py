@@ -22,13 +22,18 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
+from . import __version__
+from . import config as configmod
+from .domain import to_ascii
 from .models import DnsResult, DnsStatus
 
 QTYPE_A = 1
 QTYPE_CNAME = 5
 QTYPE_AAAA = 28
 
-UDP_RESOLVERS: list[tuple[str, str]] = [
+_CFG = configmod.load()
+
+DEFAULT_UDP_RESOLVERS: list[tuple[str, str]] = [
     ("223.5.5.5", "阿里"),
     ("119.29.29.29", "腾讯"),
     ("114.114.114.114", "114"),
@@ -36,20 +41,25 @@ UDP_RESOLVERS: list[tuple[str, str]] = [
     ("1.1.1.1", "Cloudflare"),
     ("8.8.8.8", "Google"),
 ]
+UDP_RESOLVERS: list[tuple[str, str]] = configmod.pairs(
+    _CFG.get("udp_resolvers"), DEFAULT_UDP_RESOLVERS)
 
 # IP 形式的端点排在最前：系统 DNS 被污染时，域名形式的 DoH 连不上，
 # 但 IP 形式不需要先解析，是唯一能自救的通道。
-DOH_ENDPOINTS: list[tuple[str, str]] = [
+DEFAULT_DOH_ENDPOINTS: list[tuple[str, str]] = [
     ("https://223.5.5.5/dns-query", "DoH 阿里 IP"),
     ("https://dns.alidns.com/dns-query", "DoH 阿里"),
     ("https://doh.pub/dns-query", "DoH 腾讯"),
 ]
+DOH_ENDPOINTS: list[tuple[str, str]] = configmod.pairs(
+    _CFG.get("doh_endpoints"), DEFAULT_DOH_ENDPOINTS)
 
 # 远程 hosts 情报源。它跟 DNS 查询是两回事：这里只是拿一份别人维护的
 # 域名->IP 清单当候选，不参与"UDP 与 DoH 是否一致"的污染推论，
 # 所以不受 DoH 强制不走代理那条约束限制。
-REMOTE_HOSTS_URL = os.environ.get("SITECHECK_REMOTE_HOSTS_URL",
-                                  "https://raw.hellogithub.com/hosts")
+DEFAULT_REMOTE_HOSTS_URL = "https://raw.hellogithub.com/hosts"
+REMOTE_HOSTS_URL = (os.environ.get("SITECHECK_REMOTE_HOSTS_URL")
+                    or str(_CFG.get("remote_hosts_url") or DEFAULT_REMOTE_HOSTS_URL))
 REMOTE_CACHE_TTL = 600.0       # 成功结果缓存 10 分钟
 REMOTE_FAIL_TTL = 60.0         # 失败后 1 分钟内不再重试，避免 watch 每轮都等超时
 
@@ -60,9 +70,13 @@ def build_query(host: str, qtype: int = QTYPE_A, tid: int | None = None) -> byte
     """构造 DNS 查询报文。"""
     tid = random.randint(0, 65535) if tid is None else tid
     pkt = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
-    # IDNA 编码器本身拒绝空标签，不会再产生空 label 分支。
-    for label in host.rstrip(".").encode("idna").split(b"."):
-        pkt += bytes([len(label)]) + label
+    # 统一走 to_ascii 逐标签回退：下划线、通配符、超长标签会让 encode("idna")
+    # 抛 UnicodeError，直接崩掉整次检测；这里收敛成合法线格式标签。
+    name = to_ascii(host).lstrip("*.")
+    for label in name.split("."):
+        if not label or len(label) > 63 or not label.isascii():
+            continue
+        pkt += bytes([len(label)]) + label.encode("ascii")
     return pkt + b"\x00" + struct.pack(">HH", qtype, 1)
 
 
@@ -232,7 +246,7 @@ def tcp_query(host: str, server: str, qtype: int = QTYPE_A,
             if ttls_out is not None:
                 ttls_out.extend(parsed.get("ttls", []))
             return parsed["ips"], parsed["ipv6"], parsed["rcode"]
-    except (OSError, ValueError):
+    except (OSError, ValueError, struct.error):
         return [], [], -1
 
 
@@ -307,14 +321,19 @@ def doh_query(endpoint: str, name: str, host: str,
     url = endpoint + "?dns=" + encoded
     req = urllib.request.Request(url, headers={
         "accept": "application/dns-message",
-        "user-agent": "sitecheck/2.0",
+        "user-agent": "sitecheck/%s" % __version__,
     })
     t0 = time.perf_counter()
     try:
         with _DOH_OPENER.open(req, timeout=timeout) as resp:
             data = resp.read()
-        parsed = parse_response(data)
         ms = (time.perf_counter() - t0) * 1000
+        # DoH 端点也可能返回 HTML 错误页或代理拦截页：只要 >=12 字节且 flags
+        # 低 4 位为 0，parse_response 就会误判成合法 NOERROR 空答案。
+        # 真实 DNS 响应的 QR 位（0x8000）必为 1，先验这道门。
+        if len(data) < 12 or not (data[2] & 0x80):
+            return [], [], -1, ms, "DoH 响应不是合法 DNS 报文（QR=0）"
+        parsed = parse_response(data)
         if cnames_out is not None:
             cnames_out.extend(parsed.get("cnames", []))
         if ttls_out is not None:
@@ -363,7 +382,7 @@ def system_resolve(host: str) -> list[str]:
         return []
     out: list[str] = []
     for info in infos:
-        addr = info[4][0]
+        addr = str(info[4][0])
         if addr not in out:
             out.append(addr)
     return out
@@ -414,7 +433,7 @@ def fetch_remote_ips(domain: str, timeout: float = 3.0,
     url = url or REMOTE_HOSTS_URL
     if not url:
         return []
-    host = domain.lower().strip(".")
+    host = to_ascii(domain)
 
     cached = _remote_cache.get(url)
     if cached:
@@ -425,7 +444,7 @@ def fetch_remote_ips(domain: str, timeout: float = 3.0,
 
     try:
         req = urllib.request.Request(url, headers={
-            "user-agent": "sitecheck/2.1",
+            "user-agent": "sitecheck/%s" % __version__,
             "accept": "text/plain, */*",
         })
         with urllib.request.urlopen(req, timeout=max(0.5, timeout)) as resp:
