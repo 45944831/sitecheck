@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import ctypes
 import os
 import ssl
 import sys
@@ -14,6 +15,13 @@ from sitecheck import familycheck, hosts, probe
 from sitecheck import orchestrator as orch
 from sitecheck.family import FamilyDomain
 from sitecheck_gui import app as gui
+
+
+def _patch_windll(monkeypatch, kernel):
+    """注入假的 ctypes.windll，Linux 上 ctypes 无 windll 属性能照样打桩。"""
+    monkeypatch.setattr(ctypes, "windll",
+                        types.SimpleNamespace(kernel32=kernel), raising=False)
+
 
 # ---------------------------------------------------------------- familycheck
 
@@ -55,15 +63,17 @@ def test_check_domain_ip_error_is_ignored(monkeypatch):
 
 # ---------------------------------------------------------------- hosts
 
-@pytest.mark.parametrize("exc,expected", [
-    (PermissionError(13, "busy", None, 32), "占用"),
-    (PermissionError(13, "denied", None, 5), "NEED_ADMIN"),
+@pytest.mark.parametrize("reason,expected", [
+    ("in-use", "占用"),
+    ("need-admin", "NEED_ADMIN"),
 ])
-def test_check_writable_permission(tmp_path, monkeypatch, exc, expected):
+def test_check_writable_permission(tmp_path, monkeypatch, reason, expected):
+    """直接打桩 _blocked_reason 的分类结果，避免 Windows 错误码在 Linux 上语义不同。"""
     path = tmp_path / "hosts"
     path.write_text("", encoding="utf-8")
-    monkeypatch.setattr(hosts, "is_admin", lambda: False)
-    monkeypatch.setattr(builtins, "open", lambda *_a, **_k: (_ for _ in ()).throw(exc))
+    monkeypatch.setattr(hosts, "_blocked_reason", lambda _e: reason)
+    monkeypatch.setattr(builtins, "open",
+                        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(13, "denied")))
     with pytest.raises(hosts.HostsError, match=expected):
         hosts._check_writable(path)
 
@@ -192,7 +202,7 @@ def test_target_encoding_codepage_error(monkeypatch):
         def GetConsoleOutputCP(self):
             raise RuntimeError("no console")
 
-    monkeypatch.setattr("ctypes.windll.kernel32", Kernel(), raising=False)
+    _patch_windll(monkeypatch, Kernel())
     assert gui._target_encoding(1) == "mbcs"
 
 
@@ -209,7 +219,7 @@ def test_attach_console_fdopen_and_import_error(monkeypatch):
         def GetStdHandle(self, _handle):
             return self.handles.pop(0) if self.handles else 0
 
-    monkeypatch.setattr("ctypes.windll.kernel32", Kernel(), raising=False)
+    _patch_windll(monkeypatch, Kernel())
     monkeypatch.setitem(sys.modules, "msvcrt",
                         types.SimpleNamespace(open_osfhandle=lambda fd, mode: fd))
     monkeypatch.setattr(gui.os, "fdopen",

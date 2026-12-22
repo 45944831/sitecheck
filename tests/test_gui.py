@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
+import ctypes
 import os
 import sys
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -18,6 +20,12 @@ from sitecheck_gui import app as gui
 
 from .conftest import http_ok, probe, tls_ok
 from .conftest import report as make_report
+
+
+def _patch_windll(monkeypatch, kernel):
+    """注入假的 ctypes.windll，Linux 上 ctypes 无 windll 属性能照样打桩。"""
+    monkeypatch.setattr(ctypes, "windll",
+                        types.SimpleNamespace(kernel32=kernel), raising=False)
 
 
 @pytest.fixture(scope="module")
@@ -469,7 +477,6 @@ def test_target_encoding_console_codepage(monkeypatch):
     monkeypatch.delenv("WT_SESSION", raising=False)
     char_dev = os.stat_result((stat.S_IFCHR | 0o600, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     monkeypatch.setattr(gui.os, "fstat", lambda _fd: char_dev)
-    monkeypatch.setattr(gui.os, "fstat", lambda _fd: char_dev)
 
     class Kernel:
         cp = 936
@@ -478,7 +485,7 @@ def test_target_encoding_console_codepage(monkeypatch):
             return self.cp
 
     kernel = Kernel()
-    monkeypatch.setattr("ctypes.windll.kernel32", kernel, raising=False)
+    _patch_windll(monkeypatch, kernel)
     assert gui._target_encoding(1) == "gbk"
     kernel.cp = 65001
     assert gui._target_encoding(1) == "utf-8"
@@ -523,11 +530,11 @@ def test_attach_console_win32_branches(monkeypatch):
     import types
     fake_msvcrt = types.SimpleNamespace(open_osfhandle=lambda fd, mode: fd)
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
-    monkeypatch.setattr("ctypes.windll.kernel32", Kernel(False), raising=False)
+    _patch_windll(monkeypatch, Kernel(False))
     gui._attach_console()                # AttachConsole 失败
 
     kernel = Kernel(True)
-    monkeypatch.setattr("ctypes.windll.kernel32", kernel, raising=False)
+    _patch_windll(monkeypatch, kernel)
     streams = []
     monkeypatch.setattr(gui.os, "fdopen",
                         lambda fd, mode, **_k: streams.append((fd, mode)) or object())
