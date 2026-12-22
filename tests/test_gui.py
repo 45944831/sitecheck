@@ -513,9 +513,6 @@ def test_prepare_console_bad_streams(monkeypatch):
 
 
 def test_attach_console_win32_branches(monkeypatch):
-    if os.name != "nt":
-        return
-
     class Kernel:
         def __init__(self, attached=True):
             self.attached = attached

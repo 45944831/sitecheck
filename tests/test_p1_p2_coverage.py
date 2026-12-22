@@ -207,9 +207,6 @@ def test_target_encoding_codepage_error(monkeypatch):
 
 
 def test_attach_console_fdopen_and_import_error(monkeypatch):
-    if os.name != "nt":
-        return
-
     class Kernel:
         handles = [-10]
 
